@@ -1,0 +1,36 @@
+sj.posture analysis
+
+time
+source pass {primary, replay}
+phase {inrun, takeoff, flight, outrun}
+normalized jump phase {(-1.1, 1.8)}
+canonical primary time {(15, 31)}
+subject detected {True, false}
+pose ok {true, false}
+ski ok {true, false}
+subject confidence {(0, 1)}
+angle {NA, (0, 80)}
+angle raw {NA, (-45, 80)}
+outlier {true, false}
+angle smooth {}
+segment {}
+airborne {true, false}
+angle leg {}
+angle torso {}
+n skis {}
+body inclination {}
+ski inclination {}
+
+...
+view {frontal, oblique, side}
+
+...
+ pose method { track, full guided, detector}
+
+...
+
+
+
+vsi preskoceni so stevilke
+
+

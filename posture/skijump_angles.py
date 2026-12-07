@@ -3,8 +3,9 @@
 skijump_angles.py - measure the body-to-ski angle of a ski jumper in flight.
 
 Input : a local video file or a URL (YouTube etc., downloaded with yt-dlp)
-Output: JSON with one data point every --step seconds (default 0.1 s) while the
-        jumper is airborne:  time, angle between body line and skis, all 33 body
+Output: JSON with one data point every --step seconds (default 0.1 s) in the
+        selected scope (airborne by default; all guided phases for a profile):
+        time, angle between body line and skis, all 33 body
         keypoints (2-D image + 3-D model estimate), joint angles, posture measures,
         segment angles relative to the skis, centre of mass, ski geometry; plus flight
         segments with statistics, take-off / landing estimates, camera shots, and
@@ -14,7 +15,8 @@ Output: JSON with one data point every --step seconds (default 0.1 s) while the
 Pipeline (per sampled frame)
   1. shot-cut detection (HSV histogram distance)        -> resets tracking
   2. person localisation + 2D pose (MediaPipe PoseLandmarker, heavy model),
-     run on a tracked crop first, then full frame, then detector-guided crops
+     using tracked crops, optical-flow box propagation and detector-guided candidates;
+     broadcast profiles can exclude portraits/overlays and restrict subject regions
   3. ski detection: line segments (FastLineDetector / LSD) in a region around
      the feet, with the jumper's own limbs masked out; segments must be
      collinear with a boot (heel / ankle / toe) -> dominant orientation per ski
@@ -36,6 +38,34 @@ Usage
 
 Requirements:  pip install opencv-contrib-python mediapipe numpy yt-dlp
                rapidocr-onnxruntime (overlay text, optional), matplotlib (--plot)
+
+READER'S MAP
+------------
+The script is long because it keeps the complete analysis in one portable file.  A useful
+way to read it is by following this call chain:
+
+  main()
+    -> resolve_video()             choose/download the input video
+    -> analyse_video()             sample frames and maintain all temporal state
+         -> analyse_frame()        locate one athlete, estimate pose, find skis, measure angles
+         -> postprocess()          clean the time series and identify airborne segments
+    -> build_json()                turn internal Sample objects into the public output schema
+         -> _fused_timeline()      align replay posture with primary-pass image location
+    -> dump_json()/write_csv()/save_plot()
+
+The major sections below appear in approximately that order:
+
+  * ANALYSIS_PROFILES: optional video-specific timing and subject-selection hints.
+  * PoseEstimator: MediaPipe person detection, pose estimation, and identity continuity.
+  * SkiDetector: line-based ski-axis detection around the boots.
+  * body_measures(): detailed 2-D/3-D joint, segment, and centre-of-mass calculations.
+  * Sample/analyse_frame(): the internal result for one sampled frame.
+  * postprocess(): temporal gap filling, segment detection, outlier rejection, smoothing.
+  * build_json(): summaries, shots, per-sample records, and replay/primary fusion.
+
+`Sample` is the central internal data object.  Normal fields such as `angle` and `pose_ok`
+are small scalar results.  Fields beginning with `_` hold large NumPy arrays or detector
+details used while processing; build_json() converts the useful parts to JSON-friendly data.
 """
 from __future__ import annotations
 
@@ -67,7 +97,150 @@ MODEL_URLS = {
 }
 
 
+# Broadcast-specific guidance is deliberately explicit.  Generic person detectors cannot
+# know that the moving jumper is the subject while a large, perfectly clear portrait of the
+# same athlete is composited in the lower-left corner.  The profile limits analysis to the
+# two useful passes, documents the manually verified phase boundaries, and supplies only
+# coarse search regions; every reported joint still comes from the pose model.
+
+## zabelezimo podatke
+ANALYSIS_PROFILES = {
+    "domen-planica-2025": {
+        "subject": {"name": "Domen Prevc", "nation": "SLO"},
+        "anthropometry_reference": {
+            "reported_height_m": 1.77,
+            "status": "secondary-source reference only; not imposed on pose landmarks",
+            "sources": [
+                "https://www.skijumping.pl/zawodnicy/2523/domen-prevc/",
+                "https://www.skispringen.com/athlet/domen-prevc/",
+            ],
+            "use": "Height cannot validate projected joint angles. Fusion instead checks that "
+                   "the subject's estimated limb and torso ratios remain constant across views.",
+        },
+        # Published facts are context only; they do not influence pose estimation.
+        "event": {
+            "name": "FIS Ski Jumping World Cup final",
+            "place": "Planica (SLO)",
+            "date": "2025-03-30",
+            "official_result": {
+                "distance_m": 254.5,
+                "inrun_speed_kmh": 103.1,
+                "gate": 12,
+                "wind_mps": 0.32,
+                "wind_points": -4.6,
+                "round_points": 245.3,
+            },
+            "hill": {
+                "name": "Letalnica Bratov Gorisek",
+                "hill_size_m": 240.0,
+                "k_point_m": 200.0,
+                "inrun_angle_deg": 35.10,
+                "takeoff_angle_deg": 11.50,
+                "takeoff_length_m": 8.0,
+                "landing_profile_angle_deg": 33.20,
+                "landing_angle_at_hs_deg": 29.60,
+                "vertical_drop_h_m": 102.0,
+                "horizontal_distance_n_m": 170.45,
+            },
+            "sources": {
+                "official_results": "https://medias3.fis-ski.com/pdf/2025/JP/3190/2025JP3190RL.pdf",
+                "fis_report": "https://www.fis-ski.com/ski-jumping/news/2024-25/"
+                              "prevc-produces-astounding-world-record-as-lanisek-wins-in-planica",
+                "hill_certificate": "https://medias3.fis-ski.com/pdf/homologations/JP/"
+                                    "SLO/FLY3_SLO_Planica_HS240.pdf",
+            },
+        },
+        # A pass is one view of the same jump.  `takeoff` and `landing` are visually checked
+        # anchors used to map both passes onto a shared normalized phase (0 -> 1).
+
+        ## timestamps kdaj se zacne doloena faza, za skok in za replay skoka
+        "passes": [
+            {
+                "name": "primary",
+                "start": 15.9,
+                "end": 31.2,
+                "takeoff": 21.7,
+                "landing": 27.0,
+                "phases": [
+                    # zacetek in konec faze
+                    (15.9, 21.4, "inrun"),
+                    (21.4, 22.2, "takeoff"),
+                    (22.2, 26.8, "flight"),
+                    (26.8, 27.4, "landing"),
+                    (27.4, 31.2, "outrun"),
+                ],
+            },
+            {
+                "name": "replay",
+                "start": 57.7,
+                "end": 81.5,
+                "takeoff": 59.2,
+                "landing": 79.7,
+                "phases": [
+                    (57.7, 58.9, "inrun"),
+                    (58.9, 60.3, "takeoff"),
+                    (60.3, 78.9, "flight"),
+                    (78.9, 80.5, "landing"),
+                    (80.5, 81.5, "outrun"),
+                ],
+            },
+        ],
+        # All guide coordinates are fractions of frame width/height.
+        # `allowed` ... a coarse search rectangle (torquoise),
+        # `target` ... the expected centre, and
+        # `exclude` ... removes overlays / ignore certain frame parts
+        # They only choose the person candidate; they never supply or alter body joints.
+        "subject_guides": [
+            # The lower-left broadcast portrait occupies x < .28, y > .43.  The moving
+            # jumper remains near the middle of the ramp during this shot.
+            {"start": 15.9, "end": 20.0, "allowed": (.20, .02, .62, .80),
+             "target": (.35, .45), "exclude": [(0.0, .43, .28, 1.0)]},
+            {"start": 20.0, "end": 22.9, "allowed": (.10, .02, .90, .95),
+             "target": (.43, .45), "exclude": []},
+            {"start": 22.9, "end": 31.2, "allowed": (.10, .02, .90, .95),
+             "target": (.48, .48), "exclude": []},
+            {"start": 57.7, "end": 81.5, "allowed": (.03, .01, .97, .98),
+             "target": (.50, .48), "exclude": []},
+        ],
+        "timing_note": "Replay phase is aligned to the primary pass using visually checked "
+                       "takeoff and first-contact anchors; interpolation is a phase mapping, "
+                       "not a claim that replay speed is perfectly constant.",
+    },
+}
+
+
+
+
+def profile_guide(profile, t: float):
+    """Return pass/phase/ROI guidance and replay alignment metadata for video time *t*."""
+    if not profile:
+        return None
+    # Find which recorded view (live pass or replay) contains this timestamp.
+    ps = next((p for p in profile["passes"] if p["start"] <= t < p["end"]), None)
+    if ps is None:
+        return None
+    # Phase labels are descriptive; the subject guide below controls person selection.
+    phase = next((name for a, b, name in ps["phases"] if a <= t < b), None)
+    guide = next((g for g in profile.get("subject_guides", [])
+                  if g["start"] <= t < g["end"]), {})
+    # Put passes with different playback speeds on one common scale:
+    # takeoff = 0, first landing contact = 1.
+    denom = max(ps["landing"] - ps["takeoff"], 1e-6)
+    jump_phase = (t - ps["takeoff"]) / denom
+    primary = profile["passes"][0]
+    # canonical_time answers: "where would this replay frame lie on the live-pass clock?"
+    canonical = primary["takeoff"] + jump_phase * (primary["landing"] - primary["takeoff"])
+    return {
+        "pass": ps["name"], "phase": phase,
+        "jump_phase": round(float(jump_phase), 5),
+        "canonical_time": round(float(canonical), 3),
+        "allowed": guide.get("allowed"), "target": guide.get("target"),
+        "exclude": guide.get("exclude", []),
+    }
+
+
 def ensure_model(name: str, model_dir: Path) -> Path:
+    """Return a local MediaPipe model path, downloading the model on first use."""
     model_dir.mkdir(parents=True, exist_ok=True)
     url = MODEL_URLS[name]
     p = model_dir / url.rsplit("/", 1)[-1]
@@ -152,10 +325,12 @@ def fetch_info(url: str):
 # --------------------------------------------------------------------------- #
 def angle_at(a, b, c) -> float:
     """interior angle ABC in degrees"""
+    # Build the two rays BA and BC, then use the normalized dot-product formula.
     v1, v2 = np.asarray(a) - b, np.asarray(c) - b
     n = np.linalg.norm(v1) * np.linalg.norm(v2)
     if n < 1e-6:
         return float("nan")
+    # clip() prevents tiny floating-point errors from reaching acos outside [-1, 1].
     return math.degrees(math.acos(np.clip(np.dot(v1, v2) / n, -1, 1)))
 
 
@@ -169,8 +344,11 @@ def signed_angle_to_ski(body_vec, ski_dir) -> float:
     u = np.asarray(ski_dir, float)
     u /= np.linalg.norm(u)
     b = np.asarray(body_vec, float)
+    # A detected line has no natural start/end.  Flip the ski axis so it points generally
+    # in the same direction as the ankle-to-shoulder body vector.
     if np.dot(u, b) < 0:
         u = -u
+    # atan2(cross, dot) is numerically stable even for angles near 0 or 180 degrees.
     cross = u[0] * b[1] - u[1] * b[0]
     ang = math.degrees(math.atan2(abs(cross), np.dot(u, b)))
     n = np.array([-u[1], u[0]])                # a normal of the ski
@@ -197,11 +375,21 @@ SKELETON = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24)
 
 
 class PoseEstimator:
+    """Locate the intended athlete and run MediaPipe Pose on the best candidate.
+
+    PoseLandmarker estimates the 33 body landmarks but is not an identity tracker.  The
+    ObjectDetector supplies person boxes, while previous-frame continuity and an optional
+    broadcast guide decide which person is the ski jumper.  This separation is important in
+    frames containing officials, spectators, or a large on-screen athlete portrait.
+    """
+
     def __init__(self, model_dir: Path, heavy=True, use_detector=True):
         import mediapipe as mp
         from mediapipe.tasks import python as mpt
         from mediapipe.tasks.python import vision
         self.mp = mp
+        # PoseLandmarker returns joints for one crop; ObjectDetector first tells us which
+        # person/crop to use when several people are visible.
         mpath = ensure_model("pose_heavy" if heavy else "pose_full", model_dir)
         self.pose = vision.PoseLandmarker.create_from_options(
             vision.PoseLandmarkerOptions(
@@ -218,6 +406,7 @@ class PoseEstimator:
                     score_threshold=0.25, category_allowlist=["person"]))
 
     def close(self):
+        """Release native MediaPipe resources explicitly instead of waiting for shutdown."""
         for t in (self.pose, self.det):
             if t is not None:
                 try:
@@ -226,6 +415,7 @@ class PoseEstimator:
                     pass
 
     def _run(self, rgb):
+        """Run PoseLandmarker once and convert normalized landmarks to image pixels."""
         img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
                             data=np.ascontiguousarray(rgb))
         r = self.pose.detect(img)
@@ -242,6 +432,7 @@ class PoseEstimator:
         return pts, vis, z, world
 
     def _run_crop(self, rgb, box, min_side=384):
+        """Run pose on an expanded/upscaled subject crop, then map points to full-frame pixels."""
         H, W = rgb.shape[:2]
         x0, y0, x1, y1 = box
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
@@ -263,6 +454,7 @@ class PoseEstimator:
         return pts, vis, z / sc, world
 
     def detect_people(self, rgb):
+        """Return detector confidence and full-frame box for every visible person candidate."""
         if self.det is None:
             return []
         img = self.mp.Image(image_format=self.mp.ImageFormat.SRGB,
@@ -274,37 +466,124 @@ class PoseEstimator:
                         (b.origin_x, b.origin_y, b.origin_x + b.width, b.origin_y + b.height)))
         return sorted(out, reverse=True)
 
-    def estimate(self, rgb, prev_box=None):
-        """returns (pts, vis, box, method, z, world) or None"""
-        tries = []
-        if prev_box is not None:
-            tries.append(("track", lambda: self._run_crop(rgb, prev_box)))
-        tries.append(("full", lambda: self._run(rgb)))
-        best = None
-        for name, fn in tries:
-            r = fn()
-            if r is not None and _pose_quality(r[1]) > 0.5:
-                best = (*r, name)
-                break
-        if best is None:
-            for score, box in self.detect_people(rgb)[:3]:
-                r = self._run_crop(rgb, box)
-                if r is not None and _pose_quality(r[1]) > 0.5:
-                    best = (*r, "detector")
-                    break
-        if best is None:
-            return None
-        pts, vis, z, world, name = best
+    @staticmethod
+    def _guide_score(box, guide, shape):
+        """Higher is better; -inf means that a candidate is outside the subject guide."""
+        if not guide:
+            return 0.0
+        h, w = shape[:2]
+        x0, y0, x1, y1 = box
+        cx, cy = (x0 + x1) / (2 * w), (y0 + y1) / (2 * h)
+        allowed = guide.get("allowed")
+        if allowed and not (allowed[0] <= cx <= allowed[2] and allowed[1] <= cy <= allowed[3]):
+            return -float("inf")
+        for ex in guide.get("exclude", []):
+            if ex[0] <= cx <= ex[2] and ex[1] <= cy <= ex[3]:
+                return -float("inf")
+        target = guide.get("target")
+        if not target:
+            return 0.0
+        dist = math.hypot(cx - target[0], cy - target[1])
+        return 1.0 - min(1.5, 2.0 * dist)
+
+    @staticmethod
+    def _landmark_box(pts, vis):
+        """Tight box around visible pose landmarks; require enough points to trust it."""
         good = vis > 0.3
         if good.sum() < 6:
             return None
         p = pts[good]
-        box = (float(p[:, 0].min()), float(p[:, 1].min()),
-               float(p[:, 0].max()), float(p[:, 1].max()))
-        return pts, vis, box, name, z, world
+        return (float(p[:, 0].min()), float(p[:, 1].min()),
+                float(p[:, 0].max()), float(p[:, 1].max()))
+
+    def estimate(self, rgb, prev_box=None, guide=None):
+        """Select and estimate the jumper pose for one RGB frame.
+
+        The inexpensive tracked crop is tried first.  If it is weak, detector candidates are
+        ranked by pose quality, proximity to the previous box, and the optional guide.  On
+        success the return value is ``(points, visibility, box, method, z, world_points)``.
+        If pose fails but a person box is credible, ``last_detection`` lets analyse_frame()
+        retain location-only tracking instead of inventing joints.
+        """
+        self.last_detection = None
+
+        def candidate(r, method, det_score=0.0):
+            # Convert one raw pose attempt into a comparable score.  Invalid or implausibly
+            # discontinuous candidates return None and take no further part in selection.
+            if r is None:
+                return None
+            pts, vis, z, world = r
+            q = _pose_quality(vis)
+            box = self._landmark_box(pts, vis)
+            if box is None or q <= 0.35:
+                return None
+            gs = self._guide_score(box, guide, rgb.shape)
+            if not np.isfinite(gs):
+                return None
+            continuity = 0.0
+            if prev_box is not None:
+                c0 = np.array([(prev_box[0] + prev_box[2]) / 2,
+                               (prev_box[1] + prev_box[3]) / 2])
+                c1 = np.array([(box[0] + box[2]) / 2, (box[1] + box[3]) / 2])
+                diag = max(30.0, math.hypot(prev_box[2] - prev_box[0],
+                                            prev_box[3] - prev_box[1]))
+                distance = float(np.linalg.norm(c1 - c0))
+                if distance > max(160.0, 3.0 * diag):
+                    return None
+                continuity = math.exp(-distance / diag)
+            # Pose visibility is the main term.  The guide and temporal continuity keep the
+            # identity stable; detector confidence is only a small tie-breaker.
+            score = q + 0.45 * gs + 0.35 * continuity + 0.08 * det_score
+            return score, (pts, vis, box, method, z, world)
+
+        # Once the correct athlete is acquired, a crop is both faster and substantially
+        # less likely to jump to a broadcast portrait than a fresh full-frame inference.
+        if prev_box is not None:
+            tracked = candidate(self._run_crop(rgb, prev_box), "track")
+            if tracked is not None and tracked[0] >= 0.70:
+                return tracked[1]
+
+        # With no broadcast guide, retain the useful generic full-frame fast path.
+        if not guide:
+            full = candidate(self._run(rgb), "full")
+            if full is not None and full[0] >= 0.55:
+                return full[1]
+
+        # If crop tracking failed, rank every detected person before running the more
+        # expensive pose model on at most five of them.
+        detections = []
+        for det_score, box in self.detect_people(rgb):
+            gs = self._guide_score(box, guide, rgb.shape)
+            if np.isfinite(gs):
+                detections.append((gs + 0.08 * det_score, det_score, box))
+        detections.sort(reverse=True, key=lambda x: x[0])
+        if detections:
+            _, det_score, box = detections[0]
+            # Save a box-only result in case none of the candidates yields reliable joints.
+            self.last_detection = (box, float(det_score), "detector_only")
+
+        poses = []
+        for _, det_score, box in detections[:5]:
+            c = candidate(self._run_crop(rgb, box), "detector", det_score)
+            if c is not None:
+                poses.append(c)
+
+        # A full-frame result is still useful when it agrees with the guided region.
+        if guide:
+            c = candidate(self._run(rgb), "full_guided")
+            if c is not None:
+                poses.append(c)
+        if poses:
+            return max(poses, key=lambda x: x[0])[1]
+
+        if self.last_detection is None and prev_box is not None:
+            # Last resort: retain the optical-flow prediction, explicitly without a pose.
+            self.last_detection = (prev_box, 0.2, "optical_flow_box")
+        return None
 
 
 def _pose_quality(vis):
+    """Average visibility of shoulders, hips, knees and ankles: the core posture landmarks."""
     idx = [11, 12, 23, 24, 25, 26, 27, 28]
     return float(np.mean(vis[idx]))
 
@@ -313,8 +592,17 @@ def _pose_quality(vis):
 # ski detection
 # --------------------------------------------------------------------------- #
 class SkiDetector:
+    """Estimate one or two ski axes from image line segments near the detected boots.
+
+    This is deliberately geometry-based: ski logos and motion blur split a ski edge into many
+    short segments, so detect() joins collinear pieces and scores lines by their relationship
+    to the feet and body direction.
+    """
+
     def __init__(self):
         self.fld = None
+        # Prefer OpenCV's fast line detector when the optional ximgproc module exists.
+        # The two fallbacks below keep ski detection usable with a basic OpenCV install.
         if hasattr(cv2, "ximgproc"):
             try:
                 self.fld = cv2.ximgproc.createFastLineDetector(
@@ -326,6 +614,7 @@ class SkiDetector:
             hasattr(cv2, "createLineSegmentDetector") else None
 
     def segments(self, gray):
+        """Return raw ``[x1, y1, x2, y2]`` line segments using the best OpenCV backend."""
         if self.fld is not None:
             s = self.fld.detect(gray)
         elif self.lsd is not None:
@@ -335,6 +624,7 @@ class SkiDetector:
             s = cv2.HoughLinesP(e, 1, np.pi / 360, 25, minLineLength=12, maxLineGap=4)
         if s is None:
             return np.zeros((0, 4), np.float32)
+        # All detector backends are normalized to one row per pair of line endpoints.
         return s.reshape(-1, 4).astype(np.float32)
 
     def detect(self, frame_bgr, pts, vis, prior_rel=None):
@@ -353,6 +643,8 @@ class SkiDetector:
         """
         an = (pts[27] + pts[28]) / 2
         sh = (pts[11] + pts[12]) / 2
+        # Body length is the scale reference for every threshold below.  This makes the
+        # detector less sensitive to camera zoom and video resolution.
         L = float(np.linalg.norm(sh - an))
         if L < 25:
             return None
@@ -369,6 +661,7 @@ class SkiDetector:
             roi = cv2.resize(roi, None, fx=sc, fy=sc, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         gray = cv2.createCLAHE(2.0, (8, 8)).apply(gray)
+        # Convert lines found inside the resized crop back into full-frame coordinates.
         segs = self.segments(gray) / sc + np.array([x0, y0, x0, y0], np.float32)
 
         # ---- mask of the jumper's own body -------------------------------------
@@ -416,9 +709,10 @@ class SkiDetector:
             cos_ok = D @ d0 > math.cos(math.radians(5))
             off_p = np.abs((P - p0) @ nrm)
             off_q = np.abs((Q - p0) @ nrm)
+            # A group contains unused pieces with nearly the same direction and offset.
             members = np.where(cos_ok & (off_p < tol) & (off_q < tol) & ~used)[0]
             used[members] = True
-            # weighted refit through all endpoints
+            # Weighted PCA refits one axis through all endpoints in the group.
             pts_m = np.vstack([P[members], Q[members]])
             w = np.concatenate([LEN[members], LEN[members]])
             c = np.average(pts_m, axis=0, weights=w)
@@ -430,6 +724,8 @@ class SkiDetector:
                 d = d0
             if np.dot(d, body_dir) < 0:
                 d = -d
+            # Project pieces onto the fitted axis, then measure their union without counting
+            # overlapping detections twice.
             s_int = sorted(zip(((P[members] - c) @ d).tolist(), ((Q[members] - c) @ d).tolist()))
             cover, cur_a, cur_b = 0.0, None, None      # union length along the line
             for a, b in s_int:
@@ -457,6 +753,7 @@ class SkiDetector:
         feet = {"left": [pts[27], pts[29], pts[31]], "right": [pts[28], pts[30], pts[32]]}
         best = {}
         for foot, fp in feet.items():
+            # Score a candidate independently for each boot; one line may support both boots.
             fc = np.mean(fp, axis=0)
             cand = []
             for k, ln_ in enumerate(lines):
@@ -477,6 +774,7 @@ class SkiDetector:
                 score = min(ln_["cover"], 2.0 * L) * math.exp(-dist / (0.12 * L)) \
                     * (1.3 if ln_["pair"] else 1.0) * (1.15 if tail > 0.15 * L else 1.0)
                 if prior_rel is not None:
+                    # A soft temporal prior suppresses one-frame jumps to a background edge.
                     rel = signed_angle_to_ski(sh - an, d)
                     score *= 0.35 + 0.65 * math.exp(-((rel - prior_rel) / 12.0) ** 2)
                 cand.append((score, k, dist, tip, tail))
@@ -487,6 +785,7 @@ class SkiDetector:
         if not best:
             return None
 
+        # Preserve per-ski geometry for drawing, then derive one representative flight axis.
         out = {"L": L, "skis": {}}
         for foot, b in best.items():
             ln_ = lines[b["line"]]
@@ -592,6 +891,7 @@ def _named_points(P, V=None):
     v = {n: (float(V[i]) if V is not None else 1.0) for n, i in N.items()}
 
     def mid(name, a, b):
+        # A midpoint is considered only as reliable as its less-visible endpoint.
         d[name] = (d[a] + d[b]) / 2
         v[name] = min(v[a], v[b])
     mid("mid_shoulder", "left_shoulder", "right_shoulder")
@@ -609,17 +909,20 @@ def _incl2d(p, q):
 
 
 def _angle3(a, b, c):
+    """Interior angle ABC for either 2-D or 3-D coordinate arrays."""
     v1, v2 = a - b, c - b
     n = np.linalg.norm(v1) * np.linalg.norm(v2)
     return float("nan") if n < 1e-9 else math.degrees(math.acos(np.clip(np.dot(v1, v2) / n, -1, 1)))
 
 
 def _vec_angle(u, v):
+    """Smallest unsigned angle between two vectors."""
     n = np.linalg.norm(u) * np.linalg.norm(v)
     return float("nan") if n < 1e-9 else math.degrees(math.acos(np.clip(np.dot(u, v) / n, -1, 1)))
 
 
 def _r(x, nd=1):
+    """Round a finite scalar for compact output, otherwise return None."""
     if x is None:
         return None
     try:
@@ -631,8 +934,11 @@ def _r(x, nd=1):
 
 
 def center_of_mass(d):
+    """Approximate body centre of mass from named joints and de Leva mass fractions."""
     tot, acc = 0.0, np.zeros_like(d["mid_hip"])
     for _, a, b, m, f in DE_LEVA:
+        # Locate each segment's own CoM between its proximal and distal joints, then
+        # add it to the whole-body position with that segment's mass as its weight.
         acc += m * (d[a] + f * (d[b] - d[a]))
         tot += m
     acc += HEAD_MASS * d["head_center"]
@@ -641,9 +947,16 @@ def center_of_mass(d):
 
 
 def body_measures(pts, vis, z, world, ski, frame_shape, min_vis=0.2):
-    """All per-frame body measurements (2-D image, 3-D MediaPipe world, relative to skis)."""
+    """Build the detailed measurement groups for one successful pose.
+
+    `pts` are image pixels and therefore camera/view dependent.  `world` is MediaPipe's
+    monocular 3-D estimate: useful for approximate view-independent joint angles, but not a
+    calibrated position on the hill.  Distance-like 2-D values are divided by body length so
+    they remain comparable when the camera zoom changes.
+    """
     H, W = frame_shape[:2]
     d, v = _named_points(pts, vis)
+    # Mid-ankle to mid-shoulder is used as a simple, repeatable image-scale reference.
     L = float(np.linalg.norm(d["mid_shoulder"] - d["mid_ankle"])) or 1.0
     out = {}
 
@@ -658,6 +971,7 @@ def body_measures(pts, vis, z, world, ski, frame_shape, min_vis=0.2):
     com = center_of_mass(d)
     out["derived_points_2d"]["center_of_mass"] = [_r(com[0]), _r(com[1])]
     good = vis > 0.3
+    # Ignore very uncertain landmarks when finding the athlete's visible bounding box.
     p = pts[good] if good.sum() >= 3 else pts
     out["bbox"] = [_r(p[:, 0].min()), _r(p[:, 1].min()), _r(p[:, 0].max()), _r(p[:, 1].max())]
     out["body_length_px"] = _r(L)
@@ -666,10 +980,13 @@ def body_measures(pts, vis, z, world, ski, frame_shape, min_vis=0.2):
     # --- joint angles -----------------------------------------------------------------
     ja = {}
     for name, (a, b, c) in JOINTS.items():
+        # A 2-D angle is withheld if any of its three required landmarks is unreliable.
         ok = min(v[a], v[b], v[c]) >= min_vis
         ja[name] = _r(_angle3(d[a], d[b], d[c])) if ok else None
     out["joint_angles_2d"] = ja
     if world is not None:
+        # MediaPipe world landmarks are estimated 3-D coordinates.  They reduce projection
+        # effects, but the distances should still be treated as approximate rather than surveyed.
         w, _ = _named_points(world)
         out["joint_angles_3d"] = {name: _r(_angle3(w[a], w[b], w[c]))
                                   for name, (a, b, c) in JOINTS.items()}
@@ -712,9 +1029,11 @@ def body_measures(pts, vis, z, world, ski, frame_shape, min_vis=0.2):
     # --- everything relative to the skis ----------------------------------------------
     if ski is not None:
         u = np.asarray(ski["dir"], float)
+        # Give the ski axis a stable direction: ankles -> shoulders is treated as "forward".
         if np.dot(u, d["mid_shoulder"] - d["mid_ankle"]) < 0:
             u = -u
         nrm = np.array([-u[1], u[0]])
+        # The perpendicular points upward in image coordinates, so positive means above skis.
         if nrm[1] > 0:
             nrm = -nrm
         out["relative_to_ski_2d"] = {
@@ -729,11 +1048,13 @@ def body_measures(pts, vis, z, world, ski, frame_shape, min_vis=0.2):
 
 
 def ski_geometry(ski):
+    """Convert SkiDetector's NumPy-heavy internal result into JSON-friendly geometry."""
     if ski is None:
         return None
     g = {"n_skis": ski["n_skis"], "v_angle_2d": _r(ski.get("v_angle")),
          "axis_inclination_2d": None, "visible_length_rel": _r(ski["support"], 3)}
     u = ski["dir"]
+    # Fold the undirected line onto a consistent left-to-right axis before reporting its angle.
     g["axis_inclination_2d"] = _r(math.degrees(math.atan2(-u[1], u[0])) if u[0] >= 0
                                   else math.degrees(math.atan2(u[1], -u[0])))
     for foot, sk in ski["skis"].items():
@@ -755,7 +1076,11 @@ MGL NZL SRB""".split())
 
 
 class OverlayReader:
-    """Reads on-screen graphics with RapidOCR (optional dependency)."""
+    """Read on-screen graphics with RapidOCR (optional dependency).
+
+    OCR is independent of posture tracking.  Failure or a missing OCR package only removes
+    broadcast metadata; it never prevents the pose analysis from running.
+    """
 
     def __init__(self):
         self.ocr = None
@@ -771,6 +1096,9 @@ class OverlayReader:
                       "(pip install rapidocr-onnxruntime)", file=sys.stderr)
 
     def read(self, frame, min_conf=0.75):
+        """Return confident OCR snippets with normalized boxes for one frame."""
+        # OCR returns text polygons in several API shapes depending on package version.
+        # This method normalizes them all to text/confidence/a 0..1 bounding box.
         if self.ocr is None:
             return []
         H, W = frame.shape[:2]
@@ -793,11 +1121,14 @@ class OverlayReader:
 
 
 def _norm_txt(t):
+    """Normalize OCR text for matching while keeping the original text for output."""
     return re.sub(r"\s+", "", t.upper())
 
 
 def build_ocr_events(readings, ocr_step):
     """merge identical texts seen in consecutive OCR frames into events"""
+    # `open_` remembers the latest occurrence of each normalized text.  Repeated readings
+    # become one time interval instead of dozens of duplicate JSON entries.
     events, open_ = [], {}
     for t, items in readings:
         seen = set()
@@ -822,11 +1153,14 @@ def build_ocr_events(readings, ocr_step):
 
 
 def _num(s):
+    """Parse broadcast decimals written with either a comma or a period."""
     return float(s.replace(",", "."))
 
 
 def parse_broadcast(events):
-    """extract structured facts from overlay texts"""
+    """Extract structured names, speeds, distances, gates and wind values from OCR events."""
+    # Each regular expression targets one common broadcast graphic.  Unrecognized OCR text
+    # is still preserved in ocr_events; it simply does not become a structured field here.
     info = {"athletes": [], "speed_kmh": [], "labelled_distances_m": [], "distances_m": [],
             "gate": [], "wind": [], "round": [], "records": []}
     nat_re = re.compile(r"^(?:\d{1,3}\s+)?((?:[A-ZÀ-Ž][A-Za-zÀ-ž'\-]+\s+){1,3}[A-ZÀ-Ž][A-Za-zÀ-ž'\-]+)"
@@ -837,6 +1171,8 @@ def parse_broadcast(events):
         tn = _norm_txt(t)
         span = {"first": e["first"], "last": e["last"]}
         m = nat_re.match(t)
+        # Athlete cards normally end with a three-letter FIS nation code.  The fallback
+        # immediately below handles OCR results where all spaces disappeared.
         if m and m.group(2) in FIS_NATIONS:
             info["athletes"].append({"name": m.group(1).title(), "nation": m.group(2), **span})
         else:                                  # OCR sometimes drops the spaces
@@ -849,6 +1185,7 @@ def parse_broadcast(events):
             info.setdefault("next_athlete", []).append({"text": m.group(1).strip(), **span})
         for m in re.finditer(r"(\d{2,3}[.,]\d)\s*KM\s*/?\s*H", tu):
             info["speed_kmh"].append({"value": _num(m.group(1)), **span})
+        # Distance labels are kept separately from a bare result such as "254.5 m".
         for m in re.finditer(r"(TOBEAT|PB|SB|HILLRECORD|WORLDRECORD|WR|HR|HS|K|LEADER)[:\-]?"
                              r"(\d{2,3}[.,]\d)M", tn):
             info["labelled_distances_m"].append(
@@ -869,7 +1206,7 @@ def parse_broadcast(events):
         if re.search(r"(WORLD|HILL|NEW|PERSONAL|NATIONAL|TRACK)RECORD", tn):
             m = re.search(r"(\d{3}[.,]\d)", tu)
             info["records"].append({"text": t, "value_m": _num(m.group(1)) if m else None, **span})
-    # collapse duplicates of the same athlete
+    # Collapse repeated cards for the same athlete into one first/last-seen interval.
     ath = {}
     for a in sorted(info["athletes"], key=lambda x: -x["name"].count(" ")):
         k = (a["name"].replace(" ", "").lower(), a["nation"])
@@ -885,6 +1222,7 @@ def parse_broadcast(events):
 
 
 def video_metadata_from_info(info: dict | None, path: Path) -> dict:
+    """Keep a small stable subset of yt-dlp metadata, or local-file facts as fallback."""
     md = {"file": str(path)}
     try:
         md["file_size_bytes"] = path.stat().st_size
@@ -917,6 +1255,8 @@ def camera_shift(prev_gray, gray, scale):
     """global translation between two consecutive samples (phase correlation), full-res px"""
     if prev_gray is None:
         return None
+    # The Hanning window reduces edge artefacts before phase correlation estimates the
+    # frame-wide camera translation.
     win = cv2.createHanningWindow(gray.shape[::-1], cv2.CV_32F)
     (dx, dy), resp = cv2.phaseCorrelate(prev_gray, gray, win)
     if resp < 0.05:
@@ -924,14 +1264,72 @@ def camera_shift(prev_gray, gray, scale):
     return [_r(dx * scale), _r(dy * scale), _r(resp, 3)]
 
 
+def optical_flow_box(prev_gray, gray, box):
+    """Propagate a subject box across one sampled frame using robust sparse optical flow."""
+    if prev_gray is None or gray is None or box is None:
+        return None
+    h, w = prev_gray.shape[:2]
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    pad = max(4.0, 0.25 * max(bw, bh))
+    xa, ya = max(0, int(x0 - pad)), max(0, int(y0 - pad))
+    xb, yb = min(w, int(x1 + pad)), min(h, int(y1 + pad))
+    if xb - xa < 6 or yb - ya < 6:
+        return None
+    # Only choose trackable corners near the previous athlete box; background points from the
+    # rest of the frame would mostly describe camera motion instead of athlete motion.
+    mask = np.zeros_like(prev_gray, np.uint8)
+    mask[ya:yb, xa:xb] = 255
+    p0 = cv2.goodFeaturesToTrack(prev_gray, mask=mask, maxCorners=50,
+                                 qualityLevel=0.01, minDistance=3, blockSize=5)
+    if p0 is None or len(p0) < 3:
+        return None
+    # Lucas-Kanade estimates where each selected corner moved in the new frame.
+    p1, status, err = cv2.calcOpticalFlowPyrLK(
+        prev_gray, gray, p0, None, winSize=(31, 31), maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, .01))
+    if p1 is None:
+        return None
+    ok = status.reshape(-1).astype(bool)
+    if err is not None:
+        ok &= err.reshape(-1) < 35
+    if ok.sum() < 3:
+        return None
+    delta = p1.reshape(-1, 2)[ok] - p0.reshape(-1, 2)[ok]
+    # Median displacement is robust to a few points that accidentally lock onto snow,
+    # spectators, or moving skis.  A second median removes large residual outliers.
+    med = np.median(delta, axis=0)
+    residual = np.linalg.norm(delta - med, axis=1)
+    med = np.median(delta[residual <= max(2.0, np.median(residual) * 2.5)], axis=0)
+    if not np.all(np.isfinite(med)) or np.linalg.norm(med) > max(180.0, 4 * max(bw, bh)):
+        return None
+    dx, dy = map(float, med)
+    # Move the old box by the estimated displacement, clipping it to the image boundaries.
+    return (max(0.0, x0 + dx), max(0.0, y0 + dy),
+            min(float(w - 1), x1 + dx), min(float(h - 1), y1 + dy))
+
+
 # --------------------------------------------------------------------------- #
 # per-frame analysis
 # --------------------------------------------------------------------------- #
 @dataclass
 class Sample:
+    """Mutable internal result for one video timestamp.
+
+    Availability is intentionally split into `subject_ok`, `pose_ok`, and `ski_ok`.  A distant
+    athlete can therefore keep a trustworthy location box without pretending that joints or
+    ski angles were measurable.  Underscore-prefixed members store processing-only arrays.
+    """
+
     t: float
     frame: int
     shot: int
+    source_pass: str | None = None
+    phase: str | None = None
+    jump_phase: float | None = None
+    canonical_time: float | None = None
+    subject_ok: bool = False
+    subject_confidence: float = 0.0
     pose_ok: bool = False
     ski_ok: bool = False
     angle: float | None = None           # body line (ankle->shoulder) vs ski
@@ -942,6 +1340,8 @@ class Sample:
     strong: bool = False
     knee: float | None = None
     hip: float | None = None
+    shoulder: float | None = None
+    elbow: float | None = None
     body_incl: float | None = None       # body line vs image horizontal
     ski_incl: float | None = None
     ski_support: float | None = None
@@ -964,6 +1364,7 @@ class Sample:
 
 
 def classify_view(pts, L):
+    """Estimate side/oblique/frontal view from projected shoulder/hip width vs body length."""
     sh_w = float(np.linalg.norm(pts[11] - pts[12]))
     hip_w = float(np.linalg.norm(pts[23] - pts[24]))
     torso = float(np.linalg.norm((pts[11] + pts[12]) / 2 - (pts[23] + pts[24]) / 2))
@@ -975,30 +1376,63 @@ def classify_view(pts, L):
     return "frontal", r
 
 
-def analyse_frame(frame, t, fidx, shot, pose_est, ski_det, prev_box, prior_rel=None):
-    s = Sample(t=round(t, 3), frame=fidx, shot=shot)
+def analyse_frame(frame, t, fidx, shot, pose_est, ski_det, prev_box, prior_rel=None,
+                  guide=None):
+    """Run the complete spatial analysis for one sampled frame.
+
+    The function first creates a Sample with timing/profile labels, then adds subject/pose
+    tracking.  If pose is available it computes the main joints, asks SkiDetector for the ski
+    axes, derives body-to-ski angles, classifies the view, and sets a preliminary airborne flag.
+    Temporal decisions are deliberately left to postprocess(), which can see neighbouring
+    frames.
+    """
+    s = Sample(t=round(t, 3), frame=fidx, shot=shot,
+               source_pass=guide.get("pass") if guide else None,
+               phase=guide.get("phase") if guide else None,
+               jump_phase=guide.get("jump_phase") if guide else None,
+               canonical_time=guide.get("canonical_time") if guide else None)
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    r = pose_est.estimate(rgb, prev_box)
+
+    # MediaPipe uses RGB.  PoseEstimator also decides which visible person is the jumper.
+    r = pose_est.estimate(rgb, prev_box, guide)
     if r is None:
+        # A detector/optical-flow box is still valuable for following a tiny distant jumper,
+        # but pose_ok remains False so later code cannot mistake it for measured joints.
+        fallback = getattr(pose_est, "last_detection", None)
+        if fallback is not None:
+            box, conf, method = fallback
+            s.subject_ok, s.subject_confidence = True, round(float(conf), 3)
+            s.method, s._box = method, box
+            return s, box
         return s, None
     pts, vis, box, method, z, world = r
-    s.pose_ok, s.method, s._pts = True, method, pts
+    s.subject_ok, s.pose_ok, s.method, s._pts = True, True, method, pts
+    s.subject_confidence = round(_pose_quality(vis), 3)
     s._vis, s._z, s._world, s._box = vis, z, world, box
     s.pose_q = round(_pose_quality(vis), 3)
     s.leg_vis = round(float(max(vis[27], vis[28])), 3)
+
+    # Midpoints make the measurement less sensitive to which left/right side is clearer.
     an = (pts[27] + pts[28]) / 2
     sh = (pts[11] + pts[12]) / 2
     hp = (pts[23] + pts[24]) / 2
+    # Headline joint values are the mean of left and right interior angles.
     kn = [angle_at(pts[23], pts[25], pts[27]), angle_at(pts[24], pts[26], pts[28])]
     s.knee = round(float(np.nanmean(kn)), 1)
     s.hip = round(float(np.nanmean([angle_at(pts[11], pts[23], pts[25]),
                                     angle_at(pts[12], pts[24], pts[26])])), 1)
+    s.shoulder = round(float(np.nanmean([angle_at(pts[13], pts[11], pts[23]),
+                                         angle_at(pts[14], pts[12], pts[24])])), 1)
+    s.elbow = round(float(np.nanmean([angle_at(pts[11], pts[13], pts[15]),
+                                      angle_at(pts[12], pts[14], pts[16])])), 1)
+    # `body` is the main ankle-to-shoulder axis used for the body-to-ski angle.
     body = sh - an
     L = float(np.linalg.norm(body))
     s.body_incl = round(math.degrees(math.atan2(-body[1], abs(body[0]) + 1e-9)), 1)
     s.view, wr = classify_view(pts, L)
     s.width_ratio = round(wr, 3)
 
+    # Ski detection depends on the pose because it searches around the boots and masks limbs.
     ski = ski_det.detect(frame, pts, vis, prior_rel)
     if ski is not None:
         s.ski_ok, s._ski = True, ski
@@ -1011,15 +1445,20 @@ def analyse_frame(frame, t, fidx, shot, pose_est, ski_det, prev_box, prior_rel=N
         s.angle_leg = round(signed_angle_to_ski(hp - an, d), 2)
         s.angle_torso = round(signed_angle_to_ski(sh - hp, d), 2)
         v = s.v_angle or 0.0
+        # The body-width heuristic is refined by ski V: a wide V is usually a front/rear view.
         if s.n_skis == 2 and v >= 22 or wr >= 0.8:
             s.view = "frontal"                  # wide V / wide body: front or rear view
         elif v >= 12 or wr >= 0.45:
             s.view = "oblique"
         else:
             s.view = "side"
+        # Angle confidence combines how well the body and skis were observed.  Frontal views
+        # receive a low value because the projected 2-D body-to-ski angle is not meaningful.
         conf = min(1.0, ski["support"] / 1.0) * min(1.0, s.pose_q / 0.8)
         conf *= {"side": 1.0, "oblique": 0.6, "frontal": 0.1}[s.view]
         s.confidence = round(conf, 3)
+        # This is only a preliminary single-frame airborne guess.  postprocess() later demands
+        # temporal duration and repeated strong evidence before accepting a flight segment.
         extended = s.knee > 140 and s.hip > 115
         big_enough = L >= 40
         if s.view == "frontal":
@@ -1037,6 +1476,12 @@ def analyse_frame(frame, t, fidx, shot, pose_est, ski_det, prev_box, prior_rel=N
 # temporal post-processing
 # --------------------------------------------------------------------------- #
 def postprocess(samples, step, min_len=0.6, max_gap=0.35, merge_gap=1.2):
+    """Turn noisy per-frame airborne guesses and angles into a stable time series.
+
+    Processing order: fill very short gaps, remove short/weak apparent flights, merge pieces
+    separated by a camera cut, reject unsupported angle jumps, then compute a local median.
+    The returned ``(start_index, end_index)`` pairs index the original `samples` list.
+    """
     n = len(samples)
     raw = np.array([s.airborne_raw for s in samples])
     shots = np.array([s.shot for s in samples])
@@ -1044,6 +1489,8 @@ def postprocess(samples, step, min_len=0.6, max_gap=0.35, merge_gap=1.2):
     gap = int(round(max_gap / step))
     air = raw.copy()
     i = 0
+    # Scan each consecutive False run.  If it is a short hole between True samples in the
+    # same camera shot, fill it (pose/ski detection commonly misses an isolated frame).
     while i < n:
         if not air[i]:
             j = i
@@ -1058,6 +1505,7 @@ def postprocess(samples, step, min_len=0.6, max_gap=0.35, merge_gap=1.2):
     seg_id, segments = 0, []
     i = 0
     minn = int(round(min_len / step))
+    # Convert consecutive True runs into half-open [start, end) index ranges.
     while i < n:
         if air[i]:
             j = i
@@ -1084,15 +1532,20 @@ def postprocess(samples, step, min_len=0.6, max_gap=0.35, merge_gap=1.2):
     merged = []
     mgap = int(round(merge_gap / step))
     for a, b in segments:
-        if merged and a - merged[-1][1] <= mgap:
+        prev_b = merged[-1][1] if merged else None
+        same_pass = bool(merged and
+                         samples[merged[-1][0]].source_pass == samples[a].source_pass)
+        time_gap = samples[a].t - samples[prev_b - 1].t - step if merged else float("inf")
+        if merged and same_pass and a - prev_b <= mgap and time_gap <= merge_gap + 1e-6:
             merged[-1] = (merged[-1][0], b)
         else:
             merged.append((a, b))
     for k, (a, b) in enumerate(merged):
         for i in range(a, b):
-            samples[i].airborne = bool(air[i]) or True
+            samples[i].airborne = bool(air[i])
             samples[i].segment = k
-    # outlier rejection + light smoothing, inside each segment and shot
+    # Outlier rejection + light smoothing happen inside a segment and camera shot so a real
+    # viewpoint change is not misinterpreted as a bad angle.
     for a, b in merged:
         idx = [i for i in range(a, b)]
         for i in idx:
@@ -1124,13 +1577,24 @@ def postprocess(samples, step, min_len=0.6, max_gap=0.35, merge_gap=1.2):
 # drawing
 # --------------------------------------------------------------------------- #
 def draw(frame, s: Sample):
+    """Draw the subject box, skeleton, skis, phase and headline angles on a debug frame."""
     img = frame.copy()
+    # Cyan box = selected subject; yellow/red = pose skeleton; blue/green = ski evidence/axis.
+    if s._box is not None:
+        x0, y0, x1, y1 = map(int, s._box)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (255, 220, 0), 2)
     if s._pts is not None:
         p = s._pts
         for a, b in SKELETON:
-            cv2.line(img, tuple(map(int, p[a])), tuple(map(int, p[b])), (0, 255, 255), 2)
+            if s._vis[a] > .2 and s._vis[b] > .2:
+                cv2.line(img, tuple(map(int, p[a])), tuple(map(int, p[b])),
+                         (0, 255, 255), 2)
+        for j in (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28):
+            if s._vis[j] > .2:
+                cv2.circle(img, tuple(map(int, p[j])), 4, (40, 40, 255), -1)
         an = (p[27] + p[28]) / 2
         sh = (p[11] + p[12]) / 2
+        hp = (p[23] + p[24]) / 2
         cv2.line(img, tuple(map(int, an)), tuple(map(int, sh)), (0, 0, 255), 3)
         if s._ski is not None:
             for foot, sk in s._ski["skis"].items():
@@ -1140,13 +1604,27 @@ def draw(frame, s: Sample):
             L = s._ski["L"]
             a0, a1 = an - d * L, an + d * L
             cv2.line(img, tuple(map(int, a0)), tuple(map(int, a1)), (0, 255, 0), 2)
-    col = (0, 200, 0) if s.airborne else (0, 0, 220)
-    txt = f"t={s.t:6.2f}s shot {s.shot} {'AIR' if s.airborne else '---'} "
-    if s.angle is not None:
-        txt += f"angle={s.angle:5.1f} "
-    txt += f"knee={s.knee} view={s.view}"
-    cv2.rectangle(img, (0, img.shape[0] - 34), (img.shape[1], img.shape[0]), (0, 0, 0), -1)
-    cv2.putText(img, txt, (8, img.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+        if s.hip is not None:
+            cv2.putText(img, f"hip {s.hip:.0f}", tuple(map(int, hp + (8, -8))),
+                        cv2.FONT_HERSHEY_SIMPLEX, .48, (255, 255, 255), 2, cv2.LINE_AA)
+        if s.angle is not None and s.view != "frontal":
+            cv2.putText(img, f"body-ski {s.angle:.1f}", tuple(map(int, an + (8, 18))),
+                        cv2.FONT_HERSHEY_SIMPLEX, .48, (255, 255, 255), 2, cv2.LINE_AA)
+    # The bottom status line is green for a measured pose, amber for location only, red if lost.
+    col = (80, 230, 80) if s.pose_ok else ((0, 220, 255) if s.subject_ok else (80, 80, 255))
+    state = "POSE" if s.pose_ok else ("LOCATION ONLY" if s.subject_ok else "NOT FOUND")
+    phase = f"{s.source_pass or 'video'} / {s.phase or 'outside phase'}"
+    txt1 = f"t={s.t:6.2f}s  {phase}  {state}  method={s.method or '-'}"
+    angle = f"{s.angle:.1f}" if s.angle is not None and s.view != "frontal" else "n/a"
+    txt2 = (f"body-ski={angle} deg  hip={s.hip if s.hip is not None else 'n/a'}  "
+            f"knee={s.knee if s.knee is not None else 'n/a'}  "
+            f"shoulder={s.shoulder if s.shoulder is not None else 'n/a'}  "
+            f"view={s.view or 'n/a'}")
+    cv2.rectangle(img, (0, img.shape[0] - 66), (img.shape[1], img.shape[0]), (0, 0, 0), -1)
+    cv2.putText(img, txt1, (8, img.shape[0] - 39), cv2.FONT_HERSHEY_SIMPLEX,
+                0.62, col, 2, cv2.LINE_AA)
+    cv2.putText(img, txt2, (8, img.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                0.58, (230, 230, 230), 1, cv2.LINE_AA)
     return img
 
 
@@ -1154,6 +1632,8 @@ def draw(frame, s: Sample):
 # frame access (OpenCV, with an ffmpeg fallback for codecs OpenCV cannot decode)
 # --------------------------------------------------------------------------- #
 def probe_video(path: Path) -> dict:
+    """Read video dimensions/timing and choose OpenCV or FFmpeg as the frame reader."""
+    # A trial decode is more reliable than trusting container metadata alone.
     cap = cv2.VideoCapture(str(path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 0
     nfr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -1162,6 +1642,7 @@ def probe_video(path: Path) -> dict:
     cap.release()
     meta = dict(fps=fps, frames=nfr, width=w, height=h, reader="opencv" if ok else "ffmpeg")
     if not ok or fps <= 0 or w == 0:
+        # ffprobe supplies the same fields when the OpenCV build lacks the source codec.
         if not shutil.which("ffprobe"):
             raise RuntimeError("OpenCV cannot decode this video and ffprobe/ffmpeg "
                                "is not installed")
@@ -1181,11 +1662,16 @@ def probe_video(path: Path) -> dict:
 
 
 def iter_frames(path: Path, start: float, end: float, step: float, meta: dict):
-    """yield (t, frame_index, bgr_frame) for t = start, start+step, ... < end"""
+    """Yield ``(time, frame_index, BGR frame)`` at exact `step` intervals.
+
+    Frames between requested timestamps are decoded/grabbed but not returned, which preserves
+    accurate timing without loading the complete video into memory.
+    """
     fps = meta["fps"]
     times = np.arange(start, end - 1e-9, step)
     if len(times) == 0:
         return
+    # Convert requested timestamps once, so both readers select identical frame numbers.
     targets = [int(round(t * fps)) for t in times]
     if meta["reader"] == "opencv":
         cap = cv2.VideoCapture(str(path))
@@ -1193,6 +1679,7 @@ def iter_frames(path: Path, start: float, end: float, step: float, meta: dict):
         cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
         ti = 0
         while ti < len(targets):
+            # grab() advances cheaply; retrieve() decodes/copies only a requested frame.
             if not cap.grab():
                 break
             if fidx < targets[ti]:
@@ -1208,7 +1695,7 @@ def iter_frames(path: Path, start: float, end: float, step: float, meta: dict):
                 ti += 1
         cap.release()
         return
-    # ffmpeg pipe: decode every frame from start, keep the ones we need
+    # FFmpeg fallback: read fixed-size raw BGR frames from stdout and keep requested ones.
     w, h = meta["width"], meta["height"]
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-i", str(path),
            "-t", f"{end - start + 1.0 / fps:.3f}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
@@ -1222,6 +1709,7 @@ def iter_frames(path: Path, start: float, end: float, step: float, meta: dict):
             if len(buf) < fsize:
                 break
             if fidx >= targets[ti]:
+                # copy() detaches the image from the temporary pipe buffer.
                 frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3).copy()
                 yield float(times[ti]), targets[ti], frame
                 ti += 1
@@ -1239,21 +1727,56 @@ def iter_frames(path: Path, start: float, end: float, step: float, meta: dict):
 # --------------------------------------------------------------------------- #
 def analyse_video(path: Path, step=0.1, start=0.0, end=None, model_dir=Path("models"),
                   heavy=True, cut_thresh=0.5, debug_video=None, debug_scale=0.5,
-                  progress=True, ocr_step=0.5):
+                  progress=True, ocr_step=0.5, profile_name=None):
+    """Coordinate frame sampling, tracking state, shot changes and optional debug rendering.
+
+    This is the runtime heart of the program.  It owns the model instances and all state that
+    crosses timestamps (`prev_box`, optical-flow image, previous ski angle, camera image).
+    It returns internal Sample objects plus airborne segment indexes and video metadata;
+    serialization happens later in build_json().
+    """
     meta = probe_video(path)
     fps, nfr, dur = meta["fps"], meta["frames"], meta["duration"]
     end = dur if end is None else min(end, dur)
+    profile = ANALYSIS_PROFILES.get(profile_name) if profile_name else None
+    if profile_name and profile is None:
+        raise ValueError(f"unknown analysis profile: {profile_name}")
+
+    if profile:
+        ranges = [(max(start, p["start"]), min(end, p["end"])) for p in profile["passes"]]
+        ranges = [(a, b) for a, b in ranges if b > a]
+    else:
+        ranges = [(start, end)]
+    if not ranges:
+        raise ValueError("the requested time window does not overlap the analysis profile")
+
+    def selected_frames():
+        # Profiles can contain disjoint primary/replay ranges.  Iterating them independently
+        # avoids spending model time on the celebration between those ranges.
+        for range_index, (a, b) in enumerate(ranges):
+            for t, fidx, frame in iter_frames(path, a, b, step, meta):
+                yield range_index, t, fidx, frame
 
     pose_est = PoseEstimator(model_dir, heavy=heavy)
     ski_det = SkiDetector()
     ocr = OverlayReader() if ocr_step and ocr_step > 0 else None
-    ocr_readings, next_ocr = [], start
+    ocr_readings, next_ocr = [], ranges[0][0]
     prev_cam = None
     writer = None
 
     samples, prev_hist, prev_tiny, shot, prev_box, prior = [], None, None, 0, None, None
-    for t, fidx, frame in iter_frames(path, start, end, step, meta):
-        # shot-cut detection
+    prev_subject_gray, last_range = None, None
+    for range_index, t, fidx, frame in selected_frames():
+        # Never carry identity/camera state across a gap between profile passes.
+        if last_range is not None and range_index != last_range:
+            shot += 1
+            prev_hist = prev_tiny = prev_box = prior = prev_cam = prev_subject_gray = None
+            next_ocr = t
+        last_range = range_index
+        guide = profile_guide(profile, float(t))
+
+        # Shot-cut detection combines colour-histogram and coarse pixel differences.  A cut
+        # invalidates the old subject box because image coordinates now refer to a new camera.
         small = cv2.resize(frame, (160, 90))
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
@@ -1265,23 +1788,32 @@ def analyse_video(path: Path, step=0.1, start=0.0, end=None, model_dir=Path("mod
             if (dh > cut_thresh and dp > 40) or dh > 0.65 or dp > 75:
                 shot += 1
                 prev_box, prior = None, None
+                prev_subject_gray = None
         prev_hist, prev_tiny = hist, tiny
 
-        s, box = analyse_frame(frame, float(t), fidx, shot, pose_est, ski_det, prev_box, prior)
+        subject_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # Optical flow predicts where the last subject box moved.  Pose estimation then either
+        # refines that prediction or preserves it as a clearly marked location-only result.
+        predicted_box = optical_flow_box(prev_subject_gray, subject_gray, prev_box) \
+            if prev_subject_gray is not None and prev_box is not None else prev_box
+        s, box = analyse_frame(frame, float(t), fidx, shot, pose_est, ski_det,
+                               predicted_box, prior, guide)
         prev_box = box
-        # global camera motion (phase correlation on a downscaled frame)
+        prev_subject_gray = subject_gray
+        # Global camera motion is descriptive output, separate from athlete optical flow.
         cam = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2GRAY).astype(np.float32)
         if prev_cam is not None and s.shot == samples[-1][0].shot:
             s.cam_motion = camera_shift(prev_cam, cam, frame.shape[1] / 320)
         prev_cam = cam
-        # broadcast graphics
+        # OCR is deliberately optional and sampled more slowly than body posture.
         if ocr is not None and ocr.ocr is not None and t >= next_ocr - 1e-6:
             ocr_readings.append((float(t), ocr.read(frame)))
             next_ocr = t + ocr_step
         prior = s.angle if (s.angle is not None and s.view != "frontal") else None
         samples.append((s, frame if debug_video else None))
         if progress and len(samples) % 50 == 0:
-            print(f"\r[analyse] t={t:7.2f}s / {end:.1f}s", end="", file=sys.stderr)
+            print(f"\r[analyse] t={t:7.2f}s / {ranges[-1][1]:.1f}s",
+                  end="", file=sys.stderr)
     pose_est.close()
     if progress:
         print(file=sys.stderr)
@@ -1304,10 +1836,19 @@ def analyse_video(path: Path, step=0.1, start=0.0, end=None, model_dir=Path("mod
             writer.release()
     meta["ocr_readings"] = ocr_readings
     meta["ocr_step"] = ocr_step
+    meta["analysis_profile_name"] = profile_name
+    meta["analysis_profile"] = profile
+    meta["analysis_ranges"] = ranges
     return S, segments, meta
 
 
+# --------------------------------------------------------------------------- #
+# output construction and serialization
+# --------------------------------------------------------------------------- #
+# The functions below consume completed Sample objects.  They do not run the neural models
+# or modify tracking; their job is to summarize, normalize, and serialize existing results.
 def _stat(vals):
+    """Return compact descriptive statistics after dropping missing/non-finite values."""
     v = np.array([x for x in vals if x is not None and np.isfinite(x)], float)
     if len(v) == 0:
         return None
@@ -1316,6 +1857,7 @@ def _stat(vals):
 
 
 def _get(d, *keys):
+    """Safely follow nested dictionary keys; return None as soon as data is missing."""
     for k in keys:
         if d is None:
             return None
@@ -1324,6 +1866,7 @@ def _get(d, *keys):
 
 
 def _body(s, meta):
+    """Compute and cache expensive detailed body measures only when output needs them."""
     if "_body" not in s.__dict__:
         s.__dict__["_body"] = body_measures(
             s._pts, s._vis, s._z, s._world, s._ski,
@@ -1335,12 +1878,14 @@ def _events_for_segment(S, a, b):
     """take-off / landing estimates just outside a flight segment (same camera shot)"""
     ev = {}
     sh0, sh1 = S[a].shot, S[b - 1].shot
+    # Search backward for the last crouched pose, then report the following sample as takeoff.
     for j in range(a - 1, max(-1, a - 25), -1):
         if S[j].shot != sh0:
             break
         if S[j].pose_ok and S[j].knee is not None and S[j].knee < 130:
             ev["takeoff_est"] = {"time": S[j + 1].t, "note": "first sample after in-run crouch"}
             break
+    # Search forward for renewed knee flexion; ankle separation is a rough telemark cue.
     for j in range(b, min(len(S), b + 25)):
         if S[j].shot != sh1:
             break
@@ -1354,9 +1899,538 @@ def _events_for_segment(S, a, b):
     return ev
 
 
+def _box_record(box, meta):
+    """Represent a subject box in both pixels and 0..1 normalized image coordinates."""
+    if box is None:
+        return None
+    vals = [round(float(x), 2) for x in box]
+    w, h = meta["width"], meta["height"]
+    norm = [round(vals[0] / w, 5), round(vals[1] / h, 5),
+            round(vals[2] / w, 5), round(vals[3] / h, 5)]
+    return {"xyxy_px": vals, "xyxy_normalized": norm,
+            "center_px": [round((vals[0] + vals[2]) / 2, 2),
+                          round((vals[1] + vals[3]) / 2, 2)],
+            "center_normalized": [round((norm[0] + norm[2]) / 2, 5),
+                                  round((norm[1] + norm[3]) / 2, 5)]}
+
+
+def _pass_quality(S, profile):
+    """Summarize location, pose and ski availability for every guided pass and phase."""
+    if not profile:
+        return []
+    out = []
+    for ps in profile["passes"]:
+        ss = [s for s in S if s.source_pass == ps["name"]]
+        phases = {}
+        for phase in ("inrun", "takeoff", "flight", "landing", "outrun"):
+            pp = [s for s in ss if s.phase == phase]
+            if pp:
+                phases[phase] = {
+                    "n_samples": len(pp),
+                    "subject_location_coverage": _r(sum(s.subject_ok for s in pp) / len(pp), 3),
+                    "pose_coverage": _r(sum(s.pose_ok for s in pp) / len(pp), 3),
+                    "ski_coverage": _r(sum(s.ski_ok for s in pp) / len(pp), 3),
+                }
+        out.append({
+            "name": ps["name"], "start": ps["start"], "end": ps["end"],
+            "takeoff_anchor": ps["takeoff"], "landing_anchor": ps["landing"],
+            "n_samples": len(ss),
+            "subject_location_coverage": _r(sum(s.subject_ok for s in ss) / len(ss), 3) if ss else 0,
+            "pose_coverage": _r(sum(s.pose_ok for s in ss) / len(ss), 3) if ss else 0,
+            "ski_coverage": _r(sum(s.ski_ok for s in ss) / len(ss), 3) if ss else 0,
+            "phases": phases,
+        })
+    return out
+
+
+PROPORTION_BONES = {
+    "shoulder_width": (11, 12), "hip_width": (23, 24),
+    "torso_left": (11, 23), "torso_right": (12, 24),
+    "upper_arm_left": (11, 13), "upper_arm_right": (12, 14),
+    "forearm_left": (13, 15), "forearm_right": (14, 16),
+    "thigh_left": (23, 25), "thigh_right": (24, 26),
+    "shank_left": (25, 27), "shank_right": (26, 28),
+}
+
+FUSION_FIELDS = {
+    "body_to_ski_angle_2d": "deg", "leg_to_ski_angle_2d": "deg",
+    "trunk_to_ski_angle_2d": "deg", "ski_v_angle_2d": "deg",
+    "knee_angle_2d": "deg", "hip_angle_2d": "deg",
+    "shoulder_angle_2d": "deg", "elbow_angle_2d": "deg",
+    "knee_angle_3d": "deg", "hip_angle_3d": "deg",
+    "shoulder_angle_3d": "deg", "elbow_angle_3d": "deg",
+    "leg_spread_3d": "deg", "arm_spread_3d": "deg",
+    "trunk_twist_3d": "deg", "head_to_trunk_3d": "deg",
+    "com_along_ski": "body_lengths", "com_above_ski": "body_lengths",
+}
+
+
+def _weighted_median(values, weights=None):
+    """Return a finite weighted median, or None when there is no usable value."""
+    v = np.asarray(values, float)
+    w = np.ones(len(v), float) if weights is None else np.asarray(weights, float)
+    ok = np.isfinite(v) & np.isfinite(w) & (w > 0)
+    if not np.any(ok):
+        return None
+    v, w = v[ok], w[ok]
+    order = np.argsort(v)
+    v, w = v[order], w[order]
+    return float(v[np.searchsorted(np.cumsum(w), 0.5 * w.sum(), side="left")])
+
+
+def _bone_ratios(s):
+    """Return scale-free body segment lengths for one MediaPipe world pose."""
+    if not s.pose_ok or s._world is None:
+        return None, None
+    w = np.asarray(s._world, float)
+    if w.shape != (33, 3) or not np.all(np.isfinite(w)):
+        return None, None
+    lengths = {name: float(np.linalg.norm(w[a] - w[b]))
+               for name, (a, b) in PROPORTION_BONES.items()}
+    # Hip-to-ankle plus shoulder-to-hip is pose-independent and avoids guessing head/foot ends.
+    leg = np.mean([lengths["thigh_left"] + lengths["shank_left"],
+                   lengths["thigh_right"] + lengths["shank_right"]])
+    torso = np.mean([lengths["torso_left"], lengths["torso_right"]])
+    chain = float(leg + torso)
+    if chain < 1e-6:
+        return None, None
+    return {k: v / chain for k, v in lengths.items()}, chain
+
+
+def _body_proportion_model(S):
+    """Learn fixed subject proportions and assign a consistency score to every pose.
+
+    Absolute MediaPipe world scale can drift, so the validation uses segment-length ratios.
+    Ratios are learned from all sufficiently visible observations of this same athlete; frames
+    that require several bones to change length receive a low score during fusion.
+    """
+    rows = []
+    for s in S:
+        ratios, chain = _bone_ratios(s)
+        if ratios is not None and (s.pose_q or 0) >= 0.45:
+            rows.append((s, ratios, chain))
+    if len(rows) < 5:
+        for s in S:
+            s.__dict__["proportion_consistency"] = None
+        return {"n_reference_samples": len(rows), "available": False}
+
+    prior = {}
+    for name in PROPORTION_BONES:
+        vals = np.asarray([r[name] for _, r, _ in rows], float)
+        med = float(np.median(vals))
+        # Work in log space: a 10% short and 10% long segment should be equally implausible.
+        log_dev = np.abs(np.log(np.maximum(vals, 1e-9) / max(med, 1e-9)))
+        sigma = max(0.035, 1.4826 * float(np.median(log_dev)))
+        prior[name] = {"median_ratio": _r(med, 4), "robust_log_sigma": _r(sigma, 4),
+                       "n": len(vals)}
+
+    scores = []
+    for s in S:
+        ratios, _ = _bone_ratios(s)
+        if ratios is None:
+            score = None
+        else:
+            z = [abs(math.log(max(ratios[k], 1e-9) / prior[k]["median_ratio"])) /
+                 prior[k]["robust_log_sigma"] for k in PROPORTION_BONES]
+            # A few uncertain extremities are tolerated; broad skeleton distortion is not.
+            robust_z = float(np.median(np.minimum(z, 6.0)))
+            score = float(math.exp(-0.5 * (robust_z / 2.5) ** 2))
+            scores.append(score)
+        s.__dict__["proportion_consistency"] = _r(score, 3)
+
+    chains = [chain for _, _, chain in rows]
+    return {
+        "available": True,
+        "method": "median fixed-bone ratios from MediaPipe world landmarks; no photo fitting",
+        "n_reference_samples": len(rows),
+        "normalized_bone_ratios": prior,
+        "world_kinematic_chain_m": _stat(chains),
+        "consistency_score": _stat(scores),
+        "interpretation": "A low score means estimated bone lengths changed implausibly; it "
+                          "downweights the frame but does not alter its landmarks.",
+    }
+
+
+def _mean_lr(body, group, left, right):
+    vals = [_get(body, group, left), _get(body, group, right)]
+    vals = [float(x) for x in vals if x is not None and np.isfinite(x)]
+    return float(np.mean(vals)) if vals else None
+
+
+def _fusion_value(s, name):
+    """Read one scalar fusion quantity from a Sample and its cached detailed body record."""
+    attrs = {
+        "body_to_ski_angle_2d": "angle", "leg_to_ski_angle_2d": "angle_leg",
+        "trunk_to_ski_angle_2d": "angle_torso", "ski_v_angle_2d": "v_angle",
+        "knee_angle_2d": "knee", "hip_angle_2d": "hip",
+        "shoulder_angle_2d": "shoulder", "elbow_angle_2d": "elbow",
+    }
+    if name in attrs:
+        value = getattr(s, attrs[name], None)
+    else:
+        body = s.__dict__.get("_body")
+        if name == "knee_angle_3d":
+            value = _mean_lr(body, "joint_angles_3d", "left_knee", "right_knee")
+        elif name == "hip_angle_3d":
+            value = _mean_lr(body, "joint_angles_3d", "left_hip", "right_hip")
+        elif name == "shoulder_angle_3d":
+            value = _mean_lr(body, "joint_angles_3d", "left_shoulder", "right_shoulder")
+        elif name == "elbow_angle_3d":
+            value = _mean_lr(body, "joint_angles_3d", "left_elbow", "right_elbow")
+        elif name in ("leg_spread_3d", "arm_spread_3d", "trunk_twist_3d",
+                      "head_to_trunk_3d"):
+            value = _get(body, "posture_3d", name.removesuffix("_3d"))
+        elif name == "com_along_ski":
+            value = _get(body, "center_of_mass_vs_ski", "along_ski_from_ankles")
+        elif name == "com_above_ski":
+            value = _get(body, "center_of_mass_vs_ski", "above_ski")
+        else:
+            value = None
+    try:
+        return float(value) if value is not None and np.isfinite(value) else None
+    except TypeError:
+        return None
+
+
+def _view_weight(s, field):
+    """Weight a measurement by whether its camera view can show that quantity."""
+    view = s.view
+    if field in ("body_to_ski_angle_2d", "leg_to_ski_angle_2d",
+                 "trunk_to_ski_angle_2d", "com_along_ski", "com_above_ski"):
+        return {"side": 1.0, "oblique": 0.45, "frontal": 0.0}.get(view, 0.0)
+    if field == "ski_v_angle_2d":
+        return {"frontal": 1.0, "oblique": 0.45, "side": 0.08}.get(view, 0.0)
+    if field.endswith("_2d"):
+        return {"side": 1.0, "oblique": 0.75, "frontal": 0.45}.get(view, 0.35)
+    return {"side": 0.8, "oblique": 1.0, "frontal": 0.85}.get(view, 0.7)
+
+
+def _alignment_descriptor(s):
+    """Pose signature used to recognize the same instant in recordings at different speeds."""
+    body = s.__dict__.get("_body")
+    return {
+        "knee3": _mean_lr(body, "joint_angles_3d", "left_knee", "right_knee"),
+        "hip3": _mean_lr(body, "joint_angles_3d", "left_hip", "right_hip"),
+        "shoulder3": _mean_lr(body, "joint_angles_3d", "left_shoulder", "right_shoulder"),
+        "elbow3": _mean_lr(body, "joint_angles_3d", "left_elbow", "right_elbow"),
+        "leg_spread": _get(body, "posture_3d", "leg_spread"),
+        "arm_spread": _get(body, "posture_3d", "arm_spread"),
+        "width_ratio": s.width_ratio,
+        "knee2": s.knee, "hip2": s.hip, "body_incl": s.body_incl,
+    }
+
+
+ALIGN_FEATURES = {
+    "knee3": (12.0, 1.3), "hip3": (14.0, 1.3), "shoulder3": (18.0, 0.8),
+    "elbow3": (22.0, 0.5), "leg_spread": (18.0, 0.8), "arm_spread": (22.0, 0.5),
+    "width_ratio": (0.18, 1.8), "knee2": (14.0, 0.5), "hip2": (16.0, 0.5),
+    "body_incl": (18.0, 0.4),
+}
+
+
+def _alignment_cost(a, b):
+    da, db = _alignment_descriptor(a), _alignment_descriptor(b)
+    total = used = 0.0
+    for name, (scale, weight) in ALIGN_FEATURES.items():
+        x, y = da.get(name), db.get(name)
+        if x is None or y is None or not np.isfinite(x) or not np.isfinite(y):
+            continue
+        z = min(3.0, abs(float(x) - float(y)) / scale)
+        total += weight * z * z
+        used += weight
+    if used < 1.0:
+        return 8.0
+    view_order = {"side": 0, "oblique": 1, "frontal": 2}
+    vd = abs(view_order.get(a.view, 1) - view_order.get(b.view, 1))
+    view_penalty = (0.0, 0.35, 1.25)[vd]
+    phase_prior = 0.18 * min(4.0, (abs(a.jump_phase - b.jump_phase) / 0.12) ** 2)
+    quality_penalty = 0.15 * (2.0 - (a.pose_q or 0) - (b.pose_q or 0))
+    return total / used + view_penalty + phase_prior + quality_penalty
+
+
+def _align_passes(primary, replay):
+    """Monotonically align pose sequences with dynamic programming and a soft phase prior."""
+    p = [s for s in primary if s.pose_ok]
+    r = [s for s in replay if s.pose_ok]
+    if len(p) < 3 or len(r) < 3:
+        return [], np.array([0.0, 1.0]), np.array([0.0, 1.0]), {
+            "method": "linear fallback", "n_primary_pose": len(p), "n_replay_pose": len(r)}
+
+    n, m = len(p), len(r)
+    costs = np.full((n, m), np.inf)
+    for i, ps in enumerate(p):
+        for j, rs in enumerate(r):
+            if abs(ps.jump_phase - rs.jump_phase) <= 0.28:
+                costs[i, j] = _alignment_cost(ps, rs)
+
+    dp = np.full((n, m), np.inf)
+    prev = np.full((n, m), -1, np.int32)
+    for j in range(m):
+        if np.isfinite(costs[0, j]):
+            dp[0, j] = costs[0, j] + 0.4 * (abs(r[j].jump_phase - p[0].jump_phase) / 0.05) ** 2
+    r_step = max(1e-5, float(np.median(np.diff([x.jump_phase for x in r]))))
+    for i in range(1, n):
+        expected = max(1.0, (p[i].jump_phase - p[i - 1].jump_phase) / r_step)
+        max_jump = max(3, int(math.ceil(expected * 3.0 + 2)))
+        for j in range(m):
+            if not np.isfinite(costs[i, j]):
+                continue
+            lo = max(0, j - max_jump)
+            choices = np.arange(lo, j, dtype=int)
+            if not len(choices):
+                continue
+            dj = j - choices
+            slope_penalty = 0.08 * np.abs(np.log(np.maximum(dj, 1) / expected))
+            vals = dp[i - 1, choices] + slope_penalty
+            k = int(np.argmin(vals))
+            if np.isfinite(vals[k]):
+                dp[i, j] = costs[i, j] + vals[k]
+                prev[i, j] = int(choices[k])
+
+    end_penalty = np.array([0.4 * (abs(x.jump_phase - p[-1].jump_phase) / 0.05) ** 2
+                            for x in r])
+    j = int(np.argmin(dp[-1] + end_penalty))
+    pairs = []
+    if np.isfinite(dp[-1, j]):
+        for i in range(n - 1, -1, -1):
+            pairs.append((p[i], r[j]))
+            if i:
+                j = int(prev[i, j])
+                if j < 0:
+                    pairs = []
+                    break
+        pairs.reverse()
+    if not pairs:
+        # This retains a useful result if an unusually sparse sequence defeats the slope limits.
+        last = -1
+        for ps in p:
+            choices = [(abs(rs.jump_phase - ps.jump_phase), k, rs)
+                       for k, rs in enumerate(r) if k > last]
+            if not choices:
+                break
+            _, last, rs = min(choices)
+            pairs.append((ps, rs))
+
+    rx = np.array([0.0] + [b.jump_phase for _, b in pairs] + [1.0], float)
+    py = np.array([0.0] + [a.jump_phase for a, _ in pairs] + [1.0], float)
+    # Repeated endpoint values are removed before np.interp uses this as replay->primary clock.
+    keep = np.r_[True, np.diff(rx) > 1e-8]
+    rx, py = rx[keep], py[keep]
+    nearest = [min(r, key=lambda x: abs(x.jump_phase - ps.jump_phase)) for ps in p]
+    raw_agree = np.mean([a.view == b.view for a, b in zip(p, nearest)])
+    aligned_agree = np.mean([a.view == b.view for a, b in pairs]) if pairs else 0.0
+    corrections = [a.jump_phase - b.jump_phase for a, b in pairs]
+    diagnostics = {
+        "method": "monotonic dynamic-programming pose alignment",
+        "n_primary_pose": len(p), "n_replay_pose": len(r), "n_control_pairs": len(pairs),
+        "view_agreement_linear": _r(raw_agree, 3),
+        "view_agreement_aligned": _r(aligned_agree, 3),
+        "phase_correction": _stat([abs(x) for x in corrections]),
+        "control_points": [{"primary_phase": _r(a.jump_phase, 5),
+                            "replay_phase": _r(b.jump_phase, 5),
+                            "primary_time": a.t, "replay_time": b.t,
+                            "primary_view": a.view, "replay_view": b.view}
+                           for a, b in pairs],
+    }
+    return pairs, rx, py, diagnostics
+
+
+def _robust_smooth_curve(x, y, weights, grid, unit):
+    """Fit a Huber-robust curve with a second-difference motion-smoothness penalty."""
+    x, y, base = map(lambda z: np.asarray(z, float), (x, y, weights))
+    grid = np.asarray(grid, float)
+    n = len(grid)
+    if len(x) < 4 or n < 3:
+        return None
+    A = np.zeros((len(x), n), float)
+    for row, value in enumerate(x):
+        if value <= grid[0]:
+            A[row, 0] = 1.0
+        elif value >= grid[-1]:
+            A[row, -1] = 1.0
+        else:
+            k = int(np.searchsorted(grid, value) - 1)
+            f = (value - grid[k]) / max(grid[k + 1] - grid[k], 1e-9)
+            A[row, k], A[row, k + 1] = 1.0 - f, f
+    D = np.zeros((n - 2, n), float)
+    for i in range(n - 2):
+        D[i, i:i + 3] = (1.0, -2.0, 1.0)
+    base *= n / max(base.sum(), 1e-9)
+    robust = base.copy()
+    floor = 0.02 if unit == "body_lengths" else 2.0
+    fit = np.zeros(n)
+    for _ in range(5):
+        lhs = A.T @ (robust[:, None] * A) + 8.0 * (D.T @ D) + np.eye(n) * 1e-7
+        rhs = A.T @ (robust * y)
+        fit = np.linalg.solve(lhs, rhs)
+        residual = y - A @ fit
+        centre = _weighted_median(residual, robust) or 0.0
+        sigma = 1.4826 * (_weighted_median(np.abs(residual - centre), robust) or 0.0)
+        cutoff = 1.5 * max(floor, sigma)
+        dev = np.abs(residual - centre)
+        huber = np.ones(len(dev))
+        huber[dev > cutoff] = cutoff / dev[dev > cutoff]
+        robust = base * huber
+    return fit, y - A @ fit, robust
+
+
+def _fuse_passes(S, meta, profile):
+    """Align recordings and fit auditable multi-pass posture curves with uncertainty."""
+    empty_diag = {"version": 2, "available": False}
+    if not profile or len(profile.get("passes", [])) < 2:
+        return [], empty_diag
+    primary_name, replay_name = profile["passes"][0]["name"], profile["passes"][1]["name"]
+    primary = sorted([s for s in S if s.source_pass == primary_name and
+                      s.jump_phase is not None and 0 <= s.jump_phase <= 1], key=lambda s: s.jump_phase)
+    replay = sorted([s for s in S if s.source_pass == replay_name and
+                     s.jump_phase is not None and 0 <= s.jump_phase <= 1], key=lambda s: s.jump_phase)
+    if not primary or not replay:
+        return [], empty_diag
+    for s in primary + replay:
+        if s.pose_ok:
+            _body(s, meta)
+    proportion_model = _body_proportion_model(S)
+    pairs, rx, py, alignment = _align_passes(primary, replay)
+
+    def physical_phase(s):
+        return float(s.jump_phase) if s.source_pass == primary_name else \
+            float(np.interp(s.jump_phase, rx, py))
+
+    grid = np.array([s.jump_phase for s in primary], float)
+    curves, field_diag = {}, {}
+    for field, unit in FUSION_FIELDS.items():
+        obs = []
+        for s in primary + replay:
+            value = _fusion_value(s, field)
+            vw = _view_weight(s, field)
+            if value is None or vw <= 0 or (field == "ski_v_angle_2d" and s.n_skis != 2):
+                continue
+            if field in ("body_to_ski_angle_2d", "leg_to_ski_angle_2d",
+                         "trunk_to_ski_angle_2d") and s.__dict__.get("outlier", False):
+                continue
+            q = max(0.05, float(s.pose_q or 0.0))
+            prop = float(s.__dict__.get("proportion_consistency") or 0.55)
+            weight = q * q * prop * vw
+            if "ski" in field or field.startswith("com_"):
+                weight *= min(1.0, max(0.08, float(s.ski_support or 0.0)))
+            obs.append({"x": physical_phase(s), "y": value, "w": weight,
+                        "source": s.source_pass})
+        if len(obs) < 4:
+            continue
+        # Equalize recording density so the 4x slower replay contributes more detail, not 4x
+        # the total vote. Its generally better quality is retained inside the per-frame weights.
+        for source in (primary_name, replay_name):
+            group = [o for o in obs if o["source"] == source]
+            if group:
+                total = sum(o["w"] for o in group)
+                target = float(np.median([o["w"] for o in group]))
+                for o in group:
+                    o["w"] *= target / max(total, 1e-9)
+        result = _robust_smooth_curve([o["x"] for o in obs], [o["y"] for o in obs],
+                                      [o["w"] for o in obs], grid, unit)
+        if result is None:
+            continue
+        fit, residual, final_w = result
+        uncertainty, support = [], []
+        ox = np.asarray([o["x"] for o in obs])
+        for phase in grid:
+            near = np.where(np.abs(ox - phase) <= 0.065)[0]
+            if len(near):
+                local = _weighted_median(np.abs(residual[near]), final_w[near]) or 0.0
+                u = max(0.02 if unit == "body_lengths" else 1.5, 1.4826 * local)
+                sources = sorted({obs[k]["source"] for k in near})
+                if len(sources) == 1:
+                    u *= 1.25
+            else:
+                u, sources = None, []
+            uncertainty.append(u)
+            support.append({"n": int(len(near)), "sources": sources})
+        curves[field] = {"value": fit, "uncertainty": uncertainty,
+                         "support": support, "unit": unit}
+        field_diag[field] = {
+            "unit": unit, "n_observations": len(obs),
+            "observations_by_pass": {name: sum(o["source"] == name for o in obs)
+                                     for name in (primary_name, replay_name)},
+            "robust_residual": _stat(np.abs(residual)),
+        }
+
+    aligned_replay = [(physical_phase(s), s) for s in replay if s.pose_ok]
+    timeline = []
+    for i, p in enumerate(primary):
+        r = min(aligned_replay, key=lambda x: abs(x[0] - p.jump_phase))[1] \
+            if aligned_replay else None
+        candidates = [s for s in (p, r) if s is not None and s.pose_ok]
+        posture = max(candidates, key=lambda s: (s.pose_q or 0) *
+                      (s.__dict__.get("proportion_consistency") or 0.55)) if candidates else None
+        body = posture.__dict__.get("_body") if posture is not None else None
+        reliable_angle = bool(posture and posture.angle is not None and posture.view != "frontal")
+        measures = None
+        if posture is not None:
+            measures = {
+                "body_to_ski_angle_2d": posture.angle if reliable_angle else None,
+                "leg_to_ski_angle_2d": posture.angle_leg if reliable_angle else None,
+                "trunk_to_ski_angle_2d": posture.angle_torso if reliable_angle else None,
+                "hip_angle_2d": posture.hip, "knee_angle_2d": posture.knee,
+                "shoulder_angle_2d": posture.shoulder, "elbow_angle_2d": posture.elbow,
+                "view": posture.view, "joint_angles_2d": _get(body, "joint_angles_2d"),
+                "joint_angles_3d": _get(body, "joint_angles_3d"),
+                "posture_3d": _get(body, "posture_3d"),
+                "relative_to_ski_2d": _get(body, "relative_to_ski_2d"),
+                "center_of_mass_vs_ski": _get(body, "center_of_mass_vs_ski"),
+            }
+        # Do not turn a smooth mathematical bridge across an unobserved interval into data.
+        fused = {name: (_r(record["value"][i], 3) if record["support"][i]["n"] else None)
+                 for name, record in curves.items()}
+        unc = {name: {"value": _r(record["uncertainty"][i], 3),
+                      "unit": record["unit"], **record["support"][i]}
+               for name, record in curves.items()}
+        r_phase = physical_phase(r) if r is not None else None
+        timeline.append({
+            "canonical_primary_time": p.t, "normalized_jump_phase": p.jump_phase,
+            "phase": p.phase, "primary_time": p.t, "replay_time": r.t if r else None,
+            "aligned_replay_phase": _r(r_phase, 5),
+            "alignment_phase_error": _r(abs(r_phase - p.jump_phase), 5) if r else None,
+            "posture_source": posture.source_pass if posture else None,
+            "primary_location_2d": _box_record(p._box, meta),
+            "posture_pose_quality": posture.pose_q if posture else None,
+            "posture_proportion_consistency": posture.__dict__.get(
+                "proportion_consistency") if posture else None,
+            "posture_measurements": measures,
+            "fused_measurements": fused,
+            "fused_uncertainty": unc,
+        })
+    diagnostics = {
+        "version": 2, "available": bool(curves),
+        "method": "nonlinear monotonic alignment + view/quality/proportion-weighted robust "
+                  "smooth curves; raw measurements remain unchanged",
+        "alignment": alignment,
+        "body_proportion_model": proportion_model,
+        "fields": field_diag,
+        "limitations": [
+            "Fusion is not calibrated multi-camera triangulation.",
+            "Uncertainty measures cross-pass/model agreement, not error against ground truth.",
+            "2-D ski-relative angles use side/oblique views; ski V uses frontal views.",
+        ],
+    }
+    return timeline, diagnostics
+
+
+def _fused_timeline(S, meta, profile):
+    """Compatibility wrapper returning only the version-2 fused timeline."""
+    return _fuse_passes(S, meta, profile)[0]
+
+
 def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=True,
                video_info=None):
-    # body measures for all samples that will be written / summarised
+    """Convert internal analysis state into the documented, JSON-serializable result.
+
+    Besides one record per retained timestamp, this creates aggregate flight statistics,
+    camera-shot summaries, OCR/broadcast facts, profile coverage, and the fused timeline.
+    Keeping this conversion separate from analyse_video() makes measurement logic independent
+    of output formatting.
+    """
+    # Detailed body measures are computed lazily because they are much larger than the
+    # headline per-frame angles and are not needed for discarded generic-video samples.
     for i, s in enumerate(S):
         if s.pose_ok and (s.airborne or all_frames or
                           any(b <= i < b + 25 or a - 25 <= i < a for a, b in segments)):
@@ -1365,8 +2439,17 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
     # --- overlay text ----------------------------------------------------------------
     ocr_events = build_ocr_events(meta.get("ocr_readings", []), meta.get("ocr_step") or 0.5)
     broadcast = parse_broadcast(ocr_events)
+    profile = meta.get("analysis_profile")
+    if profile and not broadcast["athletes"]:
+        subj = profile["subject"]
+        broadcast["athletes"] = [{**subj, "first": profile["passes"][0]["start"],
+                                  "last": profile["passes"][-1]["end"],
+                                  "n_seen": 0, "source": "analysis_profile"}]
+    # Fusion is computed once because it also assigns the non-destructive body-proportion
+    # consistency score that is exposed with each raw sample below.
+    fused_timeline, fusion_diagnostics = _fuse_passes(S, meta, profile)
 
-    # --- flight segments ---------------------------------------------------------------
+    # --- flight segments: aggregate statistics over each accepted airborne interval ------
     segs = []
     for k, (a, b) in enumerate(segments):
         pts = [S[i] for i in range(a, b)]
@@ -1411,15 +2494,17 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
                      "texts": [e["text"] for e in ctx]},
         ))
 
-    # --- shots -------------------------------------------------------------------------
+    # --- shots: summarize tracking/pose coverage between detected camera cuts -------------
     shots = []
     for sh in sorted({s.shot for s in S}):
         ss = [s for s in S if s.shot == sh]
         pose = [s for s in ss if s.pose_ok]
-        hfrac = [(s._box[3] - s._box[1]) / meta["height"] for s in pose if s._box]
+        subject = [s for s in ss if s.subject_ok]
+        hfrac = [(s._box[3] - s._box[1]) / meta["height"] for s in subject if s._box]
         cam = [math.hypot(s.cam_motion[0], s.cam_motion[1]) for s in ss if s.cam_motion]
         fa = sum(s.airborne for s in ss) / len(ss)
         fp = len(pose) / len(ss)
+        fs = len(subject) / len(ss)
         mh = float(np.median(hfrac)) if hfrac else 0.0
         if fa > 0.3:
             typ = "flight"
@@ -1430,17 +2515,24 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
         else:
             typ = "person_wide"
         shots.append(dict(id=sh, start=ss[0].t, end=round(ss[-1].t + step, 3), type=typ,
-                          pose_fraction=_r(fp, 2), airborne_fraction=_r(fa, 2),
+                          source_pass=ss[0].source_pass,
+                          subject_fraction=_r(fs, 2), pose_fraction=_r(fp, 2),
+                          airborne_fraction=_r(fa, 2),
                           median_person_height_frac=_r(mh, 3),
                           mean_camera_motion_px=_r(np.mean(cam)) if cam else None))
 
-    # --- samples -----------------------------------------------------------------------
+    # --- samples: turn each retained Sample into public JSON fields -----------------------
     data = []
     for s in S:
         if not (s.airborne or all_frames):
             continue
         reliable = s.angle is not None and s.view != "frontal"
-        d = dict(time=s.t,
+        d = dict(time=s.t, source_pass=s.source_pass, phase=s.phase,
+                 normalized_jump_phase=s.jump_phase,
+                 canonical_primary_time=s.canonical_time,
+                 subject_detected=s.subject_ok, pose_ok=s.pose_ok, ski_ok=s.ski_ok,
+                 subject_confidence=s.subject_confidence,
+                 subject_box=_box_record(s._box, meta),
                  angle=s.angle if reliable else None,
                  angle_raw=s.__dict__.get("angle_raw", s.angle),
                  outlier=bool(s.__dict__.get("outlier", False)),
@@ -1449,8 +2541,10 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
                  angle_leg=s.angle_leg if reliable else None,
                  angle_torso=s.angle_torso if reliable else None, n_skis=s.n_skis,
                  body_inclination=s.body_incl, ski_inclination=s.ski_incl,
-                 knee_angle=s.knee, hip_angle=s.hip, view=s.view,
+                 knee_angle=s.knee, hip_angle=s.hip,
+                 shoulder_angle=s.shoulder, elbow_angle=s.elbow, view=s.view,
                  ski_v_angle_2d=s.v_angle, confidence=s.confidence,
+                 proportion_consistency=s.__dict__.get("proportion_consistency"),
                  shot=s.shot, frame=s.frame, pose_method=s.method,
                  camera_motion_px=s.cam_motion)
         body = s.__dict__.get("_body")
@@ -1461,6 +2555,19 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
             d["skis"] = ski_geometry(s._ski)
         data.append(d)
 
+    profile_record = None
+    if profile:
+        profile_record = {
+            "name": meta.get("analysis_profile_name"),
+            "subject": profile["subject"], "event": profile["event"],
+            "anthropometry_reference": profile.get("anthropometry_reference"),
+            "passes": profile["passes"], "timing_note": profile["timing_note"],
+            "measurement_scope": "Only the two guided jump passes; crowd, celebration, and "
+                                 "the static lower-left portrait are excluded.",
+            "spatial_limit": "Primary-pass subject boxes are image coordinates. Hill dimensions "
+                             "alone do not calibrate the moving broadcast cameras, so no metric "
+                             "3-D trajectory is asserted.",
+        }
     return {
         "source": src,
         "video_file": str(path),
@@ -1468,6 +2575,10 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
                   "height": meta["height"], "duration_s": round(meta["duration"], 3)},
         "video_metadata": video_metadata_from_info(video_info, Path(path)),
         "sampling_step_s": step,
+        "analysis_profile": profile_record,
+        "pass_quality": _pass_quality(S, profile),
+        "fused_timeline": fused_timeline,
+        "fusion_diagnostics": fusion_diagnostics,
         "landmark_names": LANDMARK_NAMES,
         "definitions": DEFINITIONS,
         "broadcast_info": broadcast,
@@ -1478,8 +2589,84 @@ def build_json(src, path, S, segments, meta, step, all_frames=False, keypoints=T
     }
 
 
+def add_run_comparisons(out, paths):
+    """Use earlier analyses as repeatability checks without counting them as new evidence.
+
+    A previous run of the same MediaPipe model is correlated with the current run. It therefore
+    cannot move the fused estimate as though it were another camera/model, but its same-frame
+    disagreement is a useful lower bound on algorithmic uncertainty.
+    """
+    mapping = {
+        "angle": "body_to_ski_angle_2d", "angle_leg": "leg_to_ski_angle_2d",
+        "angle_torso": "trunk_to_ski_angle_2d", "knee_angle": "knee_angle_2d",
+        "hip_angle": "hip_angle_2d", "ski_v_angle_2d": "ski_v_angle_2d",
+    }
+    current = {round(float(d["time"]), 3): d for d in out.get("data", [])
+               if d.get("source_pass") and d.get("pose_ok")}
+    records, floors = [], {}
+    for path in paths or []:
+        path = Path(path)
+        with open(path, encoding="utf-8") as f:
+            previous = json.load(f)
+        old = {round(float(d["time"]), 3): d for d in previous.get("data", [])}
+        shared = sorted(set(current) & set(old))
+        fields = {}
+        for old_name, fused_name in mapping.items():
+            pairs = []
+            for t in shared:
+                a, b = old[t], current[t]
+                x, y = a.get(old_name), b.get(old_name)
+                try:
+                    if x is not None and y is not None and np.isfinite(x) and np.isfinite(y):
+                        pairs.append((float(x), float(y)))
+                except TypeError:
+                    pass
+            if not pairs:
+                continue
+            delta = [b - a for a, b in pairs]
+            absolute = [abs(x) for x in delta]
+            median_abs = float(np.median(absolute))
+            floor = 1.4826 * median_abs
+            floors[fused_name] = max(floors.get(fused_name, 0.0), floor)
+            fields[fused_name] = {
+                "n_same_timestamp": len(pairs),
+                "absolute_difference": _stat(absolute),
+                "current_minus_previous": _stat(delta),
+                "repeatability_uncertainty_floor": _r(floor, 2),
+            }
+        records.append({
+            "file": str(path), "same_timestamp_pose_samples": len(shared),
+            "model_independence": "correlated: same MediaPipe heavy model and similar pipeline",
+            "use": "uncertainty floor only; does not move the fused central estimate",
+            "fields": fields,
+        })
+
+    # Apply the largest repeat-run floor locally only where a fused measurement is supported.
+    for point in out.get("fused_timeline", []):
+        for field, floor in floors.items():
+            u = point.get("fused_uncertainty", {}).get(field)
+            if u is None or u.get("value") is None:
+                continue
+            u["repeat_run_floor"] = _r(floor, 3)
+            u["value"] = _r(max(float(u["value"]), floor), 3)
+    diagnostics = out.setdefault("fusion_diagnostics", {})
+    diagnostics["repeat_run_validation"] = records
+    diagnostics["repeatability_floors"] = {k: _r(v, 3) for k, v in floors.items()}
+    return out
+
+
 DEFINITIONS = {
     "time": "video time in seconds (broadcast replays are often slow motion)",
+    "source_pass": "primary live broadcast pass or slow-motion replay",
+    "phase": "manually checked coarse phase: inrun, takeoff, flight, landing or outrun",
+    "normalized_jump_phase": "0 at the visually checked takeoff anchor and 1 at first "
+                             "landing contact; used to align the replay with the primary pass",
+    "canonical_primary_time": "replay time mapped to the primary-pass clock by linear "
+                              "interpolation between takeoff and landing anchors",
+    "subject_box": "tracked athlete bounding box in pixels and normalized image coordinates; "
+                   "may exist even when the athlete is too small for a defensible pose",
+    "subject_detected / pose_ok / ski_ok": "separate availability flags for athlete location, "
+                                          "body pose, and ski geometry",
     "angle": "2-D angle (deg) between the body line (mid-ankle -> mid-shoulder) and the ski "
              "axis. Positive = body above the skis. null for frontal/rear views, outliers or "
              "when no ski was found.",
@@ -1492,6 +2679,9 @@ DEFINITIONS = {
     "knee_angle / hip_angle": "mean of left/right interior 2-D joint angles, 180 = straight",
     "view": "side | oblique | frontal (estimated from body width ratio and ski V)",
     "confidence": "0..1 heuristic (pose visibility x ski support x view)",
+    "proportion_consistency": "0..1 check that estimated fixed limb/torso length ratios agree "
+                              "with this athlete's robust multi-frame proportions; used only "
+                              "as a fusion weight, never to move landmarks",
     "camera_motion_px": "[dx, dy, response] global image shift since previous sample",
     "body.keypoints_2d": "33 MediaPipe landmarks: [x_px, y_px, z_rel_px, visibility]; z is "
                          "relative depth (smaller = closer to camera), same scale as x",
@@ -1517,14 +2707,88 @@ DEFINITIONS = {
     "shots": "camera shots between detected cuts with a coarse type",
     "broadcast_info": "facts parsed from on-screen graphics (OCR)",
     "ocr_events": "all on-screen texts with first/last time and normalised box",
+    "pass_quality": "location, pose and ski coverage for each guided pass and phase",
+    "fused_timeline": "nonlinearly phase-aligned primary/replay observations plus robust smooth "
+                      "multi-pass estimates and local disagreement uncertainty; does not imply "
+                      "metric 3-D position",
+    "fusion_diagnostics": "alignment control points, body-proportion consistency model, field "
+                          "support, robust residuals and optional repeat-run validation used to "
+                          "audit fused measurements",
 }
 
 
 def save_plot(out_json, png):
+    """Create either a generic time plot or a profile-aware primary/replay comparison."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     d = out_json["data"]
+    if out_json.get("analysis_profile"):
+        # Known videos use normalized jump phase, allowing the live and replay shots to be
+        # compared even though they occur at different video timestamps.
+        fig, (ax, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
+                                      gridspec_kw={"height_ratios": [1, 1.15]})
+        colours = {"primary": "#1769aa", "replay": "#d45d00"}
+        for name in ("primary", "replay"):
+            pts = [p for p in d if p.get("source_pass") == name and
+                   p.get("normalized_jump_phase") is not None and
+                   0 <= p["normalized_jump_phase"] <= 1]
+            angle = [p["angle"] if p.get("angle") is not None else np.nan for p in pts]
+            ax.plot([p["normalized_jump_phase"] for p in pts], angle,
+                    ".-", ms=4, lw=1, color=colours[name], label=f"{name}: side/oblique")
+        ax.set_ylabel("body-to-ski angle [deg]")
+        ax.set_title("Domen Prevc, Planica 254.5 m: phase-aligned posture measurements")
+        fused = out_json.get("fused_timeline") or []
+        fx = [p["normalized_jump_phase"] for p in fused]
+        fa = [p.get("fused_measurements", {}).get("body_to_ski_angle_2d") for p in fused]
+        fu = [p.get("fused_uncertainty", {}).get("body_to_ski_angle_2d", {}).get("value")
+              for p in fused]
+        if any(v is not None for v in fa):
+            fav = np.array([v if v is not None else np.nan for v in fa], float)
+            fuv = np.array([v if v is not None else np.nan for v in fu], float)
+            ax.plot(fx, fav, color="#111", lw=2.2, label="robust fused estimate")
+            ax.fill_between(fx, fav - fuv, fav + fuv, color="#111", alpha=.12,
+                            label="local disagreement")
+        ax.legend(loc="upper right", fontsize=8)
+
+        replay = [p for p in d if p.get("source_pass") == "replay" and
+                  p.get("normalized_jump_phase") is not None and
+                  0 <= p["normalized_jump_phase"] <= 1 and p.get("pose_ok")]
+
+        def smooth(field, radius=3):
+            # A small running median removes isolated landmark jumps but retains real trends.
+            vals = [p.get(field) for p in replay]
+            out = []
+            for i, value in enumerate(vals):
+                win = [x for x in vals[max(0, i - radius):i + radius + 1] if x is not None]
+                out.append(float(np.median(win)) if win and value is not None else np.nan)
+            return out
+
+        x = [p["normalized_jump_phase"] for p in replay]
+        for field, label, colour in (("knee_angle", "knee", "#2e7d32"),
+                                     ("hip_angle", "hip", "#7b1fa2"),
+                                     ("shoulder_angle", "shoulder / arm-trunk", "#c62828")):
+            ax2.plot(x, smooth(field), lw=.8, alpha=.3, color=colour,
+                     label=f"{label}: replay raw")
+            fused_field = field.replace("_angle", "_angle_2d")
+            fy = [p.get("fused_measurements", {}).get(fused_field) for p in fused]
+            if any(v is not None for v in fy):
+                ax2.plot(fx, [v if v is not None else np.nan for v in fy], lw=1.8,
+                         color=colour, label=f"{label}: fused")
+        ax2.set_ylabel("joint angle [deg]")
+        ax2.set_xlabel("normalised jump phase (0 = takeoff, 1 = first landing contact)")
+        ax2.legend(loc="best", fontsize=7, ncol=2)
+        for a in (ax, ax2):
+            a.axvspan(0, 1, color="#eaf1f8", zorder=-2)
+            a.axvline(0, color="#777", lw=.8)
+            a.axvline(1, color="#777", lw=.8)
+            a.grid(alpha=.25)
+            a.set_xlim(-.03, 1.03)
+        fig.tight_layout()
+        fig.savefig(png, dpi=140)
+        plt.close(fig)
+        return
+    # Without a profile, retain ordinary video time and shade every detected flight segment.
     fig, ax = plt.subplots(figsize=(11, 4))
     for seg in out_json["segments"]:
         ax.axvspan(seg["start"], seg["end"], color="#dde8f6", lw=0)
@@ -1536,6 +2800,7 @@ def save_plot(out_json, png):
         ax.plot(t, a, ".", color="#2a6fdb", ms=5, label="angle" if first else None)
         ts = [p["time"] if p.get("angle_smooth") is not None else np.nan for p in pts]
         as_ = [p["angle_smooth"] if p.get("angle_smooth") is not None else np.nan for p in pts]
+        # NaNs deliberately break the line wherever no trustworthy angle was measured.
         ax.plot(ts, as_, "-", color="#1b3f7a", lw=1.2, alpha=.8,
                 label="median of 3" if first else None)
         fr = [p["time"] for p in pts if p["view"] == "frontal"]
@@ -1561,7 +2826,7 @@ def save_plot(out_json, png):
 
 
 def dump_json(obj, fp):
-    """indented JSON, but short numeric lists kept on one line"""
+    """Write readable indented JSON while keeping short numeric coordinate lists on one line."""
     txt = json.dumps(obj, indent=1, ensure_ascii=False)
     txt = re.sub(r"\[\s*([-0-9.eE,\s]*?|null|true|false)\s*\]",
                  lambda m: "[" + re.sub(r"\s+", " ", m.group(1)).replace(" ,", ",") + "]"
@@ -1576,11 +2841,15 @@ CSV_GROUPS = ("joint_angles_2d", "joint_angles_3d", "posture_3d", "relative_to_s
 
 
 def write_csv(out, path):
+    """Flatten top-level and selected nested scalar measurements into one row per sample."""
     import csv
     rows = []
     for d in out["data"]:
+        # Dictionaries/lists do not fit a flat CSV cell layout, so start with scalar fields.
         r = {k: v for k, v in d.items() if not isinstance(v, (dict, list))}
         body = d.get("body") or {}
+        # Prefix nested measurement names (for example joint_angles_3d.left_knee) so column
+        # meaning remains clear and duplicate names from different groups cannot collide.
         for g in CSV_GROUPS:
             for k, v in (body.get(g) or {}).items():
                 if not isinstance(v, list):
@@ -1598,7 +2867,38 @@ def write_csv(out, path):
         w.writerows(rows)
 
 
+def write_fusion_csv(out, path):
+    """Write one auditable fused row per primary-pass phase, including uncertainty/support."""
+    import csv
+    rows = []
+    for point in out.get("fused_timeline", []):
+        row = {k: point.get(k) for k in ("canonical_primary_time", "normalized_jump_phase",
+                                         "phase", "primary_time", "replay_time",
+                                         "aligned_replay_phase", "alignment_phase_error",
+                                         "posture_source", "posture_pose_quality",
+                                         "posture_proportion_consistency")}
+        for name, value in point.get("fused_measurements", {}).items():
+            row[name] = value
+            u = point.get("fused_uncertainty", {}).get(name) or {}
+            row[f"{name}.uncertainty"] = u.get("value")
+            row[f"{name}.repeat_run_floor"] = u.get("repeat_run_floor")
+            row[f"{name}.n_observations"] = u.get("n")
+            row[f"{name}.sources"] = "+".join(u.get("sources") or [])
+        rows.append(row)
+    if not rows:
+        return
+    cols = []
+    for row in rows:
+        cols += [k for k in row if k not in cols]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=cols)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
+    """Parse command-line options and run the high-level analyse -> serialize workflow."""
+    # 1) Define the command-line interface.  argparse also generates `--help` automatically.
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", help="video file or URL (YouTube etc.)")
@@ -1619,19 +2919,34 @@ def main():
     ap.add_argument("--debug-video", default=None, help="write annotated mp4 (1 frame per step)")
     ap.add_argument("--plot", default=None, help="write PNG plot of angle over time")
     ap.add_argument("--csv", default=None, help="also write a flat CSV of all scalar measures")
+    ap.add_argument("--fusion-csv", default=None,
+                    help="write phase-aligned robust multi-pass estimates and uncertainty")
+    ap.add_argument("--comparison-run", action="append", default=[],
+                    help="earlier result JSON used as a correlated repeatability check; repeatable")
     ap.add_argument("--source-url", default=None,
                     help="for a local file: URL it came from (to add title/uploader/... metadata)")
+    ap.add_argument("--profile", choices=sorted(ANALYSIS_PROFILES), default=None,
+                    help="guided broadcast profile (limits analysis to verified subject windows, "
+                         "rejects overlays, and aligns replay timing)")
     a = ap.parse_args()
 
+    # 2) Resolve a local path.  URL sources are downloaded; local files pass through unchanged.
     path, info = resolve_video(a.source, Path(a.cache), a.max_height)
     if info is None and a.source_url:
         info = fetch_info(a.source_url)
     print(f"[video] {path}", file=sys.stderr)
+
+    # 3) Run computer vision first, then separately build the serializable output structure.
     S, segs, meta = analyse_video(path, a.step, a.start, a.end, Path(a.models),
                                   heavy=not a.fast, debug_video=a.debug_video,
-                                  ocr_step=a.ocr_step)
-    out = build_json(a.source, path, S, segs, meta, a.step, a.all_frames,
+                                  ocr_step=a.ocr_step, profile_name=a.profile)
+    out = build_json(a.source, path, S, segs, meta, a.step,
+                     a.all_frames or bool(a.profile),
                      keypoints=not a.no_keypoints, video_info=info)
+    if a.comparison_run:
+        add_run_comparisons(out, a.comparison_run)
+
+    # 4) JSON is the primary output.  CSV and the plot are optional views of the same result.
     op = a.output or str(Path(path).with_suffix(".angles.json"))
     with open(op, "w", encoding="utf-8") as f:
         dump_json(out, f)
@@ -1649,6 +2964,8 @@ def main():
                                                    for x in bi["athletes"]), file=sys.stderr)
     if a.csv:
         write_csv(out, a.csv)
+    if a.fusion_csv:
+        write_fusion_csv(out, a.fusion_csv)
     if a.plot:
         save_plot(out, a.plot)
 
