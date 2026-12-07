@@ -9,8 +9,56 @@ __pycache__/
 # Notebooks
 .ipynb_checkpoints/
 
-# Maps
+# Private/local project material
+informatica/
+2024_03_Planica_12_winds/
 simulation/2024_03_Planica_12_winds/
+
+# LaTeX build artifacts (keep .tex, .bib, and final .pdf files)
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.dvi
+*.fdb_latexmk
+*.fls
+*.glg
+*.glo
+*.gls
+*.idx
+*.ilg
+*.ind
+*.ist
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex.gz
+*.synctex(busy)
+*.toc
+*.vrb
+*.xdv
+*.acn
+*.acr
+*.alg
+*.loa
+*.lol
+_minted-*/
+
+# Local editor state
+.vscode/settings.json
+
+# Large local/generated video analyses
+jump_comparison_2025_planica/**/*.mp4
+jump_comparison_2025_planica/archive_before_realign/
+posture/fused_extended.mp4
+posture/posture_v2-*.mp4
+
+# Local submission bundle (the final PDF remains visible to Git)
+SSM-article.zip
 
 # Environments
 .venv/
