@@ -1,0 +1,37 @@
+<section id="planica-distance-gap" data-viz-composition>
+  <div data-viz-container></div>
+  <script type="application/json" data-viz-chart>
+    {
+      "id": "planica-distance-gap-chart",
+      "title": "Domen vs Lanišek final: decomposing the 13.0 m gap",
+      "description": "Official gate and wind compensation converted to distance equivalents. The remainder is the gap not explained by those two scoring adjustments.",
+      "height": 340,
+      "spec": {
+        "type": "waterfall",
+        "x": "component",
+        "y": "distance_m",
+        "beginning": 0,
+        "ending": 13,
+        "xLabel": "Component",
+        "yLabel": "Distance equivalent (m)",
+        "valueFormat": {
+          "style": "decimal",
+          "minimumFractionDigits": 1,
+          "maximumFractionDigits": 2
+        }
+      },
+      "columns": ["component", "distance_m"],
+      "rows": [
+        ["Higher gate for Domen", 7.5833333333],
+        ["Stronger headwind for Anže", -2.5],
+        ["Remaining performance gap", 7.9166666667]
+      ]
+    }
+  </script>
+</section>
+<script type="module">
+  import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.2.3/element.js";
+  const root = document.getElementById("planica-distance-gap");
+  const config = JSON.parse(root.querySelector("[data-viz-chart]").textContent);
+  mountChart(root.querySelector("[data-viz-container]"), config);
+</script>

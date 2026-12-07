@@ -1,0 +1,6 @@
+clip,source_start_s,source_end_s,athlete,round,distance_m,speed_kmh,gate,wind_ms,wind_points,gate_points,style_points,round_total
+01_domen_prevc_245.0m_round1.mp4,12.8,28.0,Domen Prevc,1,245.0,103.7,13,0.09,-1.3,0.0,57.0,229.7
+02_anze_lanisek_247.5m_round1.mp4,42.6,59.0,Anze Lanisek,1,247.5,104.0,13,0.15,-2.2,0.0,58.5,233.3
+03_andreas_wellinger_236.5m_final.mp4,72.8,88.5,Andreas Wellinger,final,236.5,103.5,12,0.33,-4.8,18.0,58.5,235.5
+04_domen_prevc_254.5m_world_record.mp4,99.0,129.0,Domen Prevc,final,254.5,103.1,12,0.32,-4.6,18.0,46.5,245.3
+05_anze_lanisek_241.5m_final.mp4,135.5,156.5,Anze Lanisek,final,241.5,102.3,11,0.53,-7.6,27.1,59.5,248.8
