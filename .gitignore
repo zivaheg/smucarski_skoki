@@ -14,9 +14,12 @@ simulation/2024_03_Planica_12_winds/
 
 # Environments
 .venv/
+.venv-posture/
+.video_tools/
 env/
 venv/
 flight_env/
+posture/models/
 
 # Data & results
 *.npz
