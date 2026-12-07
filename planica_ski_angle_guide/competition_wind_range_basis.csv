@@ -1,0 +1,7 @@
+source,scope,min_m_s,max_m_s,average_m_s,interpretation,url
+FIS Planica 2025 final competition,round 1 displayed average longitudinal wind,-0.13,0.32,0.11,positive=headwind; common broadcast range,https://medias3.fis-ski.com/pdf/2025/JP/3190/2025JP3190RL.pdf
+FIS Planica 2025 final competition,final round displayed average longitudinal wind,-0.24,0.58,0.24,positive=headwind; common broadcast range,https://medias3.fis-ski.com/pdf/2025/JP/3190/2025JP3190RL.pdf
+FIS Planica 2024 competition,round 1 displayed average longitudinal wind,-0.41,0.25,-0.17,positive=headwind; common broadcast range,https://medias2.fis-ski.com/pdf/2024/JP/3188/2024JP3188RL.pdf
+FIS Planica 2024 competition,final round displayed average longitudinal wind,-1.0,-0.22,-0.62,positive=headwind; common broadcast range,https://medias2.fis-ski.com/pdf/2024/JP/3188/2024JP3188RL.pdf
+local 203-flight Planica archive,individual zone longitudinal values,-1.78,2.44,,motivates extended -2 to +2 engineering grid,local combined_dataset.npz
+Jung et al. 2019 optimisation,research wind scenarios,-4.0,4.0,,research envelope; not normal competition lookup,https://pubmed.ncbi.nlm.nih.gov/30940358/

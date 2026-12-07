@@ -1,0 +1,36 @@
+{
+  "distance_step_m": 5,
+  "readable_lookup_step_m": 10,
+  "distance_max_m": 240,
+  "longitudinal_grid_m_s": [
+    -2.0,
+    0.25,
+    2.0
+  ],
+  "positive_longitudinal_is": "headwind",
+  "reference_cohort": "102 long-flight reference jumps from 203 accepted Planica flights",
+  "alpha_engineering_slope_deg_per_m_s": 1.0,
+  "alpha_slope_status": "explicit interpolation prior, not a measured universal optimum",
+  "published_flying_hill_maximum_optimum_alpha_shift_deg": 4.9,
+  "normal_display_range_m_s": [
+    -1.0,
+    1.0
+  ],
+  "extended_local_engineering_range_m_s": [
+    -2.0,
+    2.0
+  ],
+  "research_only_range_m_s": [
+    -4.0,
+    4.0
+  ],
+  "important_wind_dimensions": [
+    "longitudinal speed and sign",
+    "distance/location",
+    "vertical-plane direction offset",
+    "independent updraft/downdraft",
+    "crosswind magnitude",
+    "gust/turbulence scale",
+    "athlete/equipment aerodynamic polar"
+  ]
+}

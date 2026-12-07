@@ -1,0 +1,46 @@
+phase,phase_label,driver,outcome,low_n,high_n,high_minus_low_median,bootstrap_95_ci_low,bootstrap_95_ci_high,descriptive_direction
+early,Early stabilized flight,tangent_m_s,opening_deg,34,38,-2.4138723597546914,-5.639254726890692,0.46516562685683027,uncertain
+early,Early stabilized flight,tangent_m_s,alpha_kinematic_deg,34,38,0.9381229166690623,-0.7889137704599491,2.3588572740715064,uncertain
+early,Early stabilized flight,tangent_m_s,edge_roll_abs_deg,34,38,-0.22743959516240508,-2.363569451147701,4.184233051072725,uncertain
+early,Early stabilized flight,tangent_m_s,combined_asymmetry_deg,34,38,-0.0021385646149854054,-1.5454231326581473,2.027639668504466,uncertain
+early,Early stabilized flight,tangent_m_s,correction_rate_deg_s,34,38,-0.4317294372295848,-0.9762031321619673,0.45168023065091223,uncertain
+early,Early stabilized flight,turbulence_m_s,opening_deg,34,33,-1.5447797229046785,-3.708262766419081,1.3753554448500018,uncertain
+early,Early stabilized flight,turbulence_m_s,alpha_kinematic_deg,34,33,0.5132415230342957,-1.359104939443898,2.47811494490751,uncertain
+early,Early stabilized flight,turbulence_m_s,edge_roll_abs_deg,34,33,3.88768277310923,-0.7131361287759148,6.148188114177568,uncertain
+early,Early stabilized flight,turbulence_m_s,combined_asymmetry_deg,34,33,1.6496877438935504,-0.5389995670996663,3.2638015813067622,uncertain
+early,Early stabilized flight,turbulence_m_s,correction_rate_deg_s,34,33,-0.10865336134440184,-1.0330088250777048,1.1636904761915412,uncertain
+early,Early stabilized flight,crosswind_m_s,opening_deg,36,33,-0.15505727270430825,-3.564244588744584,2.7547348484848904,uncertain
+early,Early stabilized flight,crosswind_m_s,alpha_kinematic_deg,36,33,0.12890055179436288,-1.4672259467101298,1.905829728093785,uncertain
+early,Early stabilized flight,crosswind_m_s,edge_roll_abs_deg,36,33,-0.6569821428572347,-4.255472370766526,2.4142472935766404,uncertain
+early,Early stabilized flight,crosswind_m_s,combined_asymmetry_deg,36,33,-0.15854416180895559,-1.8724222703223,1.1369577700075253,uncertain
+early,Early stabilized flight,crosswind_m_s,correction_rate_deg_s,36,33,-0.41409523809543103,-1.8880679590009963,0.6049299719882129,uncertain
+middle,Middle flight,tangent_m_s,opening_deg,33,34,-1.3088235294117965,-4.048897058823631,1.3171874999999602,uncertain
+middle,Middle flight,tangent_m_s,alpha_kinematic_deg,33,34,0.3157401179258379,-1.1130683510818824,2.2198917081470655,uncertain
+middle,Middle flight,tangent_m_s,edge_roll_abs_deg,33,34,0.21756149361267774,-2.225264203808877,4.895732244318211,uncertain
+middle,Middle flight,tangent_m_s,combined_asymmetry_deg,33,34,0.23948163082445895,-0.8758362135173572,1.3618425853361393,uncertain
+middle,Middle flight,tangent_m_s,correction_rate_deg_s,33,34,-0.5985463839084648,-1.5673301872060403,1.2045293866077778,uncertain
+middle,Middle flight,turbulence_m_s,opening_deg,31,38,-1.1879788306451218,-4.1039463299980925,2.574095796676506,uncertain
+middle,Middle flight,turbulence_m_s,alpha_kinematic_deg,31,38,0.915978087087705,-0.8456034237387158,1.9456143291922743,uncertain
+middle,Middle flight,turbulence_m_s,edge_roll_abs_deg,31,38,1.4189866935482058,-0.9198858596040864,4.728046370967782,uncertain
+middle,Middle flight,turbulence_m_s,combined_asymmetry_deg,31,38,-0.8849462100846743,-2.3575387671205434,0.7106590909091297,uncertain
+middle,Middle flight,turbulence_m_s,correction_rate_deg_s,31,38,1.1008255131976785,-0.9552629310354632,1.852802469337449,uncertain
+middle,Middle flight,crosswind_m_s,opening_deg,39,29,-0.26515570451034876,-3.20750000000017,3.7871751567398086,uncertain
+middle,Middle flight,crosswind_m_s,alpha_kinematic_deg,39,29,0.5243084025720108,-1.5638551715899425,1.6088943451946633,uncertain
+middle,Middle flight,crosswind_m_s,edge_roll_abs_deg,39,29,2.0816589717740612,-1.4574420821113776,4.622451612902978,uncertain
+middle,Middle flight,crosswind_m_s,combined_asymmetry_deg,39,29,0.688591397849347,-0.9516417225737257,1.258828315412158,uncertain
+middle,Middle flight,crosswind_m_s,correction_rate_deg_s,39,29,0.49978711484437,-0.795758143939903,1.798314393939176,uncertain
+late,Late flight before landing preparation,tangent_m_s,opening_deg,34,38,1.7125712597330285,-4.676446236558944,5.7016237486096255,uncertain
+late,Late flight before landing preparation,tangent_m_s,alpha_kinematic_deg,34,38,-0.9937803703625789,-3.4504795831097548,1.9059789304384012,uncertain
+late,Late flight before landing preparation,tangent_m_s,edge_roll_abs_deg,34,38,2.3472237530786586,-2.2375184878726264,4.842662582101866,uncertain
+late,Late flight before landing preparation,tangent_m_s,combined_asymmetry_deg,34,38,0.13556835372629727,-1.2500796591121024,1.2244135834129248,uncertain
+late,Late flight before landing preparation,tangent_m_s,correction_rate_deg_s,34,38,-0.9379502257770245,-2.09671100164147,1.0339901477840359,uncertain
+late,Late flight before landing preparation,turbulence_m_s,opening_deg,34,39,-2.5892467159275974,-7.176451612903058,1.421430110837482,uncertain
+late,Late flight before landing preparation,turbulence_m_s,alpha_kinematic_deg,34,39,-0.22682828458241744,-2.2455878213946314,2.4759314271207664,uncertain
+late,Late flight before landing preparation,turbulence_m_s,edge_roll_abs_deg,34,39,0.420818260368506,-3.680878713997662,3.1762297619048105,uncertain
+late,Late flight before landing preparation,turbulence_m_s,combined_asymmetry_deg,34,39,0.1185872023811454,-1.734242547937118,1.227209359605764,uncertain
+late,Late flight before landing preparation,turbulence_m_s,correction_rate_deg_s,34,39,0.6109781328743313,-0.5714721071619251,1.8807630261420627,uncertain
+late,Late flight before landing preparation,crosswind_m_s,opening_deg,33,32,-2.392795698924761,-6.943066773928435,2.714131773398826,uncertain
+late,Late flight before landing preparation,crosswind_m_s,alpha_kinematic_deg,33,32,2.2590667330673213,-1.252720801891917,3.9781225898657757,uncertain
+late,Late flight before landing preparation,crosswind_m_s,edge_roll_abs_deg,33,32,-2.3450270935960447,-4.862488403119567,2.9089838721265053,uncertain
+late,Late flight before landing preparation,crosswind_m_s,combined_asymmetry_deg,33,32,-0.21252500000058117,-1.3239211111116098,1.610256834666704,uncertain
+late,Late flight before landing preparation,crosswind_m_s,correction_rate_deg_s,33,32,0.3009743281488184,-0.9706280788180788,1.400362213965735,uncertain

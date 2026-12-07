@@ -1,0 +1,99 @@
+{
+  "accepted_jumps": 203,
+  "distance_m": {
+    "min": 117.44117647058775,
+    "median": 209.23999999999901,
+    "max": 242.58064516128943
+  },
+  "long_flight_reference": {
+    "definition": "upper half of distance residual after OLS adjustment for initial speed and 12 zone-wind medians",
+    "n": 102,
+    "residual_cutoff_m": 2.7612754249186082,
+    "adjustment_r_squared": 0.13241353544031353
+  },
+  "phase_definitions": [
+    {
+      "key": "early",
+      "label": "Early stabilized flight",
+      "start": 0.15,
+      "end": 0.35,
+      "zone": "takeoff",
+      "tangent_index": 3,
+      "cross_index": 6,
+      "turbulence_index": 9
+    },
+    {
+      "key": "middle",
+      "label": "Middle flight",
+      "start": 0.35,
+      "end": 0.65,
+      "zone": "middle",
+      "tangent_index": 4,
+      "cross_index": 7,
+      "turbulence_index": 10
+    },
+    {
+      "key": "late",
+      "label": "Late flight before landing preparation",
+      "start": 0.65,
+      "end": 0.85,
+      "zone": "landing",
+      "tangent_index": 5,
+      "cross_index": 8,
+      "turbulence_index": 11
+    }
+  ],
+  "wind_tercile_breaks": {
+    "early": {
+      "tangent_m_s": [
+        0.20211904761904792,
+        0.793010752688173
+      ],
+      "turbulence_m_s": [
+        0.08249999999999999,
+        0.13278571428571226
+      ],
+      "crosswind_m_s": [
+        0.407777777777777,
+        0.6391666666666667
+      ]
+    },
+    "middle": {
+      "tangent_m_s": [
+        0.18583333333333332,
+        0.8941666666666666
+      ],
+      "turbulence_m_s": [
+        0.13749999999999998,
+        0.20500000000000002
+      ],
+      "crosswind_m_s": [
+        0.5366666666666666,
+        0.8966666666666666
+      ]
+    },
+    "late": {
+      "tangent_m_s": [
+        -0.2222701149425315,
+        0.5144270833333253
+      ],
+      "turbulence_m_s": [
+        0.09833333333333333,
+        0.16218390804597532
+      ],
+      "crosswind_m_s": [
+        0.3308333333333333,
+        0.5266666666666666
+      ]
+    }
+  },
+  "minimum_reference_cell": 5,
+  "compact_tuple": "V opening / kinematic AoA proxy / mean absolute roll (degrees)",
+  "limitations": [
+    "observational single-event Planica data; not a causal optimization",
+    "athlete identity, gate, mass, equipment, and take-off impulse are unavailable",
+    "kinematic AoA is ski pitch minus trajectory angle, not a fully air-relative AoA",
+    "crosswind is unsigned in the supplied data, so left/right corrections cannot be inferred",
+    "project angle frames have not been independently calibrated against the literature frames"
+  ]
+}
