@@ -49,7 +49,7 @@ simulation/2024_03_Planica_12_winds/
 _minted-*/
 
 # Local editor state
-.vscode/settings.json
+.vscode/
 
 # Large local/generated video analyses
 jump_comparison_2025_planica/**/*.mp4
